@@ -1,7 +1,7 @@
-//! Shared sidecar transactions for the editor and non-interactive review tools.
+//! Local review sidecar storage and transactions.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use helix_core::RopeSlice;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{sidecar_path, CommentAnchor, ReviewComment};
+use super::anchor::{sidecar_path, CommentAnchor, ReviewComment};
 
 const MAX_SIDECAR_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -275,27 +275,13 @@ impl ReviewSidecar {
     }
 }
 
-/// Readers retain their last bytes; writers lock, compare, then atomically replace.
-/// CLI transactions take the same lock before reading, so concurrent additions
-/// allocate distinct IDs and preserve each other's threads.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct ReviewStore {
-    pub(crate) data: ReviewSidecar,
-    pub(crate) comments: Vec<ReviewComment>,
-    pub(super) locations: HashMap<u64, super::TrackedAnchor>,
-    pub(super) anchors_moved: bool,
-    /// Last snapshot adopted by this editor. Sidecar reloads can advance the
-    /// stored session while the open view still has its previous baseline.
-    pub(super) editor_snapshot: Option<(String, ReviewSnapshot)>,
-    pub(crate) generation: u64,
-    pub(crate) path: Option<PathBuf>,
-    saved: Option<Vec<u8>>,
-    stamp: Option<(SystemTime, u64)>,
-    pub(crate) dirty: bool,
-    pub(crate) error: Option<String>,
+    data: ReviewSidecar,
+    dirty: bool,
 }
 
-pub fn read_sidecar(path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_sidecar(path: &Path) -> Result<Option<Vec<u8>>> {
     match File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
@@ -311,7 +297,7 @@ pub fn read_sidecar(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn lock(path: &Path, wait: bool) -> Result<File> {
+fn lock(path: &Path) -> Result<File> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let file = OpenOptions::new()
@@ -320,21 +306,8 @@ pub(super) fn lock(path: &Path, wait: bool) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(PathBuf::from(name))?;
-    if wait {
-        file.lock().context("Cannot lock review sidecar")?;
-    } else {
-        file.try_lock()
-            .context("Another review writer is saving this sidecar; retry the operation")?;
-    }
+    file.lock().context("Cannot lock review sidecar")?;
     Ok(file)
-}
-
-fn file_stamp(path: &Path) -> Result<Option<(SystemTime, u64)>> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(Some((metadata.modified()?, metadata.len()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }
 
 impl ReviewStore {
@@ -342,86 +315,22 @@ impl ReviewStore {
         &self.data
     }
 
-    pub fn load(&mut self, source: &Path) -> Result<bool> {
-        self.load_inner(source, false)
-    }
-
-    fn load_inner(&mut self, source: &Path, discard: bool) -> Result<bool> {
+    pub fn load(source: &Path) -> Result<Self> {
         let path = sidecar_path(source);
-        let result = (|| {
-            let stamp = file_stamp(&path)?;
-            let bytes =
-                read_sidecar(&path).with_context(|| format!("Cannot read {}", path.display()))?;
-            if self.path.as_ref() == Some(&path) {
-                if !discard && bytes == self.saved {
-                    self.stamp = stamp;
-                    return Ok(false);
-                }
-                ensure!(discard || !self.dirty, "Review sidecar changed outside Helix; finish or discard the pending comment first");
-            }
-            let data = bytes
-                .as_deref()
-                .map(ReviewSidecar::from_bytes)
-                .transpose()?
-                .unwrap_or_default();
-            // A concurrent reply or state change doesn't invalidate the editor's
-            // change tracking, even if the buffer has since gained duplicate text.
-            if self.path.as_ref() == Some(&path) && !self.locations.is_empty() {
-                let previous: HashMap<_, _> = self.data.threads.iter().map(|t| (t.id, t)).collect();
-                let mut locations = HashMap::new();
-                for thread in &data.threads {
-                    if previous.get(&thread.id).is_some_and(|old| {
-                        old.original_anchor == thread.original_anchor
-                            && old.snapshot == thread.snapshot
-                            && old.anchor == thread.anchor
-                            && old.anchor_content_hash == thread.anchor_content_hash
-                    }) {
-                        if let Some(location) = self.locations.remove(&thread.id) {
-                            locations.insert(thread.id, location);
-                        }
-                    }
-                }
-                self.locations = locations;
-            } else {
-                self.locations.clear();
-            }
-            self.data = data;
-            self.path = Some(path);
-            self.saved = bytes;
-            self.stamp = stamp;
-            self.dirty = false;
-            self.generation = self.generation.wrapping_add(1);
-            self.rebuild_comments();
-            Ok(true)
-        })();
-        self.error = result.as_ref().err().map(|error| format!("{error:#}"));
-        result
+        let bytes =
+            read_sidecar(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+        let data = bytes
+            .as_deref()
+            .map(ReviewSidecar::from_bytes)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self { data, dirty: false })
     }
 
-    pub fn save(&mut self, source: &Path) -> Result<()> {
-        let path = sidecar_path(source);
-        let _guard = lock(&path, false)?;
-        self.save_locked(&path)
-    }
-
-    pub(super) fn save_locked(&mut self, path: &Path) -> Result<()> {
-        if let Some(error) = &self.error {
-            bail!("{error}");
-        }
-        ensure!(
-            self.path.as_deref() == Some(path),
-            "Source path changed while editing a comment"
-        );
-        ensure!(
-            read_sidecar(path)? == self.saved,
-            "Review sidecar changed outside Helix; refusing to overwrite its comments"
-        );
+    fn save_locked(&self, path: &Path) -> Result<()> {
         self.data.validate()?;
         if self.data.reviews.is_empty() && self.data.threads.is_empty() {
-            if self.saved.is_some() {
-                std::fs::remove_file(path)?;
-            }
-            self.saved = None;
+            std::fs::remove_file(path)?;
         } else {
             let mut bytes = serde_json::to_vec_pretty(&self.data)?;
             bytes.push(b'\n');
@@ -435,28 +344,14 @@ impl ReviewStore {
             file.write_all(&bytes)?;
             file.flush()?;
             file.persist(path).map_err(|error| error.error)?;
-            self.saved = Some(bytes);
         }
-        self.dirty = false;
-        // The atomic replacement has committed. A failed metadata lookup only
-        // invalidates the polling cache and should not roll back in-memory data.
-        self.stamp = file_stamp(path).unwrap_or(None);
         Ok(())
-    }
-
-    pub fn externally_changed(&self) -> Result<bool> {
-        self.path
-            .as_deref()
-            .map(|path| file_stamp(path).map(|stamp| stamp != self.stamp))
-            .transpose()
-            .map(|changed| changed.unwrap_or(false))
     }
 
     pub fn transaction<T>(source: &Path, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let path = sidecar_path(source);
-        let _guard = lock(&path, true)?;
-        let mut store = Self::default();
-        store.load(source)?;
+        let _guard = lock(&path)?;
+        let mut store = Self::load(source)?;
         let result = edit(&mut store)?;
         if store.dirty {
             store.save_locked(&path)?;
@@ -469,11 +364,6 @@ impl ReviewStore {
             .active_review
             .as_ref()
             .and_then(|id| self.session(id))
-    }
-
-    pub fn discard(&mut self, source: &Path) -> Result<()> {
-        self.load_inner(source, true)?;
-        Ok(())
     }
 
     pub fn session(&self, id: &str) -> Option<&ReviewSession> {
@@ -492,7 +382,7 @@ impl ReviewStore {
             let id = existing.id.clone();
             if self.data.active_review.as_ref() != Some(&id) {
                 self.data.active_review = Some(id.clone());
-                self.changed();
+                self.dirty = true;
             }
             return id;
         }
@@ -521,7 +411,7 @@ impl ReviewStore {
                     thread.review_id.clone_from(&session.id);
                 }
             }
-            self.changed();
+            self.dirty = true;
         }
         if let Some(existing) = self
             .data
@@ -543,30 +433,17 @@ impl ReviewStore {
                 || existing.aliases != session.aliases
             {
                 *existing = session.clone();
-                self.changed();
+                self.dirty = true;
             }
         } else {
             self.data.reviews.push(session.clone());
-            self.changed();
+            self.dirty = true;
         }
         if self.data.active_review.as_deref() != Some(&session.id) {
             self.data.active_review = Some(session.id.clone());
-            self.changed();
+            self.dirty = true;
         }
         session.id
-    }
-
-    pub fn activate(&mut self, id: &str) -> Result<()> {
-        let id = self
-            .session(id)
-            .with_context(|| format!("Unknown review {id}"))?
-            .id
-            .clone();
-        if self.data.active_review.as_ref() != Some(&id) {
-            self.data.active_review = Some(id);
-            self.changed();
-        }
-        Ok(())
     }
 
     pub fn thread(&self, id: u64) -> Option<&ReviewThread> {
@@ -616,8 +493,7 @@ impl ReviewStore {
                 text,
             }],
         });
-        self.changed();
-        self.rebuild_comments();
+        self.dirty = true;
         Ok(id)
     }
 
@@ -642,8 +518,7 @@ impl ReviewStore {
             text,
         });
         thread.resolved = false;
-        self.changed();
-        self.rebuild_comments();
+        self.dirty = true;
         Ok(id)
     }
 
@@ -658,12 +533,9 @@ impl ReviewStore {
             return false;
         };
         if message.text != text {
-            message.text.clone_from(&text);
+            message.text = text;
             message.updated_at = timestamp();
-            if let Some(comment) = self.comments.iter_mut().find(|comment| comment.id == id) {
-                comment.text = text;
-            }
-            self.changed();
+            self.dirty = true;
         }
         true
     }
@@ -677,7 +549,7 @@ impl ReviewStore {
             .context("Unknown review thread")?;
         if thread.resolved != resolved {
             thread.resolved = resolved;
-            self.changed();
+            self.dirty = true;
         }
         Ok(())
     }
@@ -699,34 +571,7 @@ impl ReviewStore {
                 self.data.active_review = self.data.reviews.first().map(|review| review.id.clone());
             }
         }
-        self.locations
-            .retain(|id, _| self.data.threads.iter().any(|thread| thread.id == *id));
-        self.changed();
-        self.rebuild_comments();
-        Ok(())
-    }
-
-    pub(crate) fn changed(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
         self.dirty = true;
-    }
-
-    pub(crate) fn rebuild_comments(&mut self) {
-        self.comments = self
-            .data
-            .threads
-            .iter()
-            .flat_map(|thread| {
-                let mut anchor = thread.anchor.clone();
-                if let Some(location) = self.locations.get(&thread.id) {
-                    anchor.range.clone_from(&location.range);
-                }
-                thread.messages.iter().map(move |message| ReviewComment {
-                    id: message.id,
-                    anchor: anchor.clone(),
-                    text: message.text.clone(),
-                })
-            })
-            .collect();
+        Ok(())
     }
 }

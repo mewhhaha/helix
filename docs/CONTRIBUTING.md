@@ -72,9 +72,8 @@ You can pass another binary path, such as `target/release/hx`. Use a binary buil
 without the `integration` feature, which replaces the real terminal backend.
 No terminal emulator or display server is needed. The harness decodes Kitty and
 Ghostty cursor images and Ghostty 1.4 animation clips, checks offscreen uploads,
-playback controls, decoded storage limits, movement, focus and resizing, verifies
-cursor fallback in ordinary terminals and multiplexers, and exercises readonly
-review commands and the `z r` toggle.
+playback controls, decoded storage limits, movement, focus and resizing, and verifies
+cursor fallback in ordinary terminals and multiplexers.
 
 CI runs this harness against the optimized native build using the nightly pinned
 in `rust-toolchain.toml`.

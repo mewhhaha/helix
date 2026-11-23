@@ -265,3 +265,188 @@ fn deleted_files_can_be_reviewed_and_pr_identity_survives_branch_renames() -> Re
     assert!(!source.exists(), "review recreated a deleted source file");
     Ok(())
 }
+
+#[test]
+fn large_selections_keep_the_full_range_with_a_small_anchor_excerpt() {
+    let text = Rope::from_str(&format!(
+        "begin\n{}end\n",
+        "long selected row\n".repeat(10_000)
+    ));
+    let anchor = CommentAnchor::new(
+        CommentSide::Current,
+        None,
+        text.slice(..),
+        0..text.len_chars(),
+    );
+    assert_eq!(anchor.locate(text.slice(..)), Some(0..text.len_chars()));
+    assert!(anchor.quote.len() < 4096);
+    let shifted = Rope::from_str(&format!("prologue\n{text}"));
+    assert_eq!(
+        anchor.locate(shifted.slice(..)),
+        Some(9..9 + text.len_chars())
+    );
+}
+
+#[test]
+fn concurrent_agent_transactions_preserve_all_messages_and_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.rs");
+    std::fs::write(&source, "source\n").unwrap();
+    let review = ReviewSession::new(
+        "main".into(),
+        Some("feature".into()),
+        None,
+        ReviewSnapshot::default(),
+    );
+    let review_id = review.id.clone();
+    ReviewStore::transaction(&source, |store| {
+        store.select(review);
+        Ok(())
+    })
+    .unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    std::thread::scope(|scope| {
+        for agent in 0..8 {
+            let barrier = barrier.clone();
+            let source = &source;
+            let review_id = &review_id;
+            scope.spawn(move || {
+                barrier.wait();
+                ReviewStore::transaction(source, |store| {
+                    store.add(
+                        review_id,
+                        CommentAnchor::new(
+                            CommentSide::Current,
+                            None,
+                            Rope::from_str("source\n").slice(..),
+                            0..6,
+                        ),
+                        format!("agent-{agent}"),
+                        "finding".into(),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+        }
+    });
+    let store = ReviewStore::load(&source).unwrap();
+    assert_eq!(store.data().threads.len(), 8);
+    let ids: std::collections::HashSet<_> = store
+        .data()
+        .threads
+        .iter()
+        .map(|thread| thread.id)
+        .collect();
+    assert_eq!(ids.len(), 8);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "source\n");
+}
+
+#[test]
+fn changed_or_ambiguous_code_does_not_acquire_an_unrelated_comment() {
+    let text = Rope::from_str("prefix\nselected\nsuffix\n");
+    let anchor = CommentAnchor::new(CommentSide::Current, None, text.slice(..), 7..15);
+    assert_eq!(
+        anchor.locate(Rope::from_str("new\nprefix\nselected\nsuffix\n").slice(..)),
+        Some(11..19)
+    );
+    assert!(anchor
+        .locate(Rope::from_str("prefix\nmodified\nsuffix\n").slice(..))
+        .is_none());
+    let duplicated = Rope::from_str("prefix\nselected\nsuffix\nprefix\nselected\nsuffix\n");
+    assert!(anchor.locate(duplicated.slice(..)).is_none());
+
+    let original = Rope::from_str("first()\nreturn None\nfinish()\n");
+    let anchor = CommentAnchor::new(CommentSide::Current, None, original.slice(..), 8..19);
+    let different_function = Rope::from_str("other()\nreturn None\notherend()\n");
+    assert!(anchor.locate(different_function.slice(..)).is_none());
+}
+
+#[test]
+fn explicit_reviews_survive_last_removal_and_keep_monotonic_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let review = |name: &str| {
+        ReviewSession::new(
+            name.into(),
+            Some("main".into()),
+            None,
+            ReviewSnapshot::default(),
+        )
+    };
+    let text = Rope::from("note");
+    let anchor = CommentAnchor::new(CommentSide::Current, None, text.slice(..), 0..4);
+    let (a, b, first) = ReviewStore::transaction(&path, |store| {
+        let a = store.select(review("A"));
+        let b = store.select(review("B"));
+        let id = store.add(&a, anchor.clone(), "reviewer".into(), "first".into())?;
+        store.remove(id)?;
+        Ok((a, b, id))
+    })
+    .unwrap();
+    ReviewStore::transaction(&path, |store| {
+        assert_eq!(store.active().unwrap().id, b);
+        assert!(store.session(&a).is_some());
+        assert!(store.add(&b, anchor, "reviewer".into(), "second".into())? > first);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migrated_thread_uses_the_same_branch_identity_on_repeated_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(anchor::sidecar_path(&path), br#"{"version":1,"comments":[{"id":1,"anchor":{"side":"current","range":{"start":0,"end":1},"quote":"x","prefix":"","suffix":""},"text":"legacy"}]}"#).unwrap();
+    let session = ReviewSession::new(
+        "HEAD".into(),
+        Some("main".into()),
+        None,
+        ReviewSnapshot {
+            head_commit: Some("a".repeat(40)),
+            ..Default::default()
+        },
+    );
+    let legacy_id =
+        ReviewStore::transaction(&path, |store| Ok(store.active().unwrap().id.clone())).unwrap();
+    for _ in 0..2 {
+        ReviewStore::transaction(&path, |store| {
+            let id = store.select(session.clone());
+            assert_eq!(store.thread(1).unwrap().review_id, id);
+            assert_eq!(id, session.id);
+            assert_eq!(store.session(&legacy_id).unwrap().id, id);
+            assert_eq!(store.data().reviews.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+    ReviewStore::transaction(&path, |store| {
+        let other = ReviewSession::new(
+            "HEAD".into(),
+            Some("other".into()),
+            None,
+            session.snapshot.clone(),
+        );
+        store.select(other);
+        assert_ne!(store.active().unwrap().id, session.id);
+        let anchor = store.thread(1).unwrap().anchor.clone();
+        let message = store.add(&legacy_id, anchor, "agent".into(), "checked".into())?;
+        assert_eq!(store.thread(message).unwrap().review_id, session.id);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn highly_repetitive_changed_selections_can_remain_detached() {
+    let block = format!("{}z", "a".repeat(8192));
+    let original = Rope::from(format!("{}{block}b", "a".repeat(40)));
+    let anchor = CommentAnchor::new(
+        CommentSide::Current,
+        None,
+        original.slice(..),
+        40..40 + block.len(),
+    );
+    let shifted = Rope::from(format!("{}{original}", "a".repeat(32768)));
+    assert!(anchor.locate(shifted.slice(..)).is_none());
+}

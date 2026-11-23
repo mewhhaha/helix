@@ -65,7 +65,7 @@ jobs:
       - name: Build optimized native binary
         run: cargo build --profile opt --config 'target."cfg(all())".rustflags=["-C", "target-cpu=native"]' --package helix-term --locked
 
-      - name: Check terminal graphics and review mode
+      - name: Check terminal graphics
         run: python3 contrib/terminal-smoke.py target/opt/hx
 
   test:

@@ -3,7 +3,7 @@ use std::{collections::VecDeque, sync::Arc};
 use helix_core::{syntax, text_annotations::TextAnnotations, Position};
 use helix_stdx::cache::BoundedCache;
 use helix_view::{
-    document::{Mode, ReviewKey},
+    document::Mode,
     editor::{Config, CursorCache, GutterConfig},
     graphics::Rect,
     view::ViewPosition,
@@ -50,11 +50,6 @@ pub(super) struct RenderKey {
     colors: Option<Identity<ColorRanges>>,
     code_actions: bool,
     diff: Option<(u64, bool)>,
-    review_diff: Option<ReviewKey>,
-    diff_mode: bool,
-    diff_cursor: Option<helix_view::annotations::diff::DiffCursor>,
-    comment_cursor: Option<helix_view::annotations::diff::CommentCursor>,
-    comments_generation: u64,
     gutters: GutterConfig,
     tab_width: usize,
     indent_width: usize,
@@ -125,15 +120,6 @@ impl RenderKey {
                 .map(|colors| Identity(colors.color_ranges.clone())),
             code_actions: doc.code_action_hints(view.id),
             diff: doc.diff_handle().map(|diff| diff.render_key()),
-            diff_mode: view.diff_mode.enabled(),
-            diff_cursor: view.diff_mode.cursor(doc, view.id).cloned(),
-            comment_cursor: view.diff_mode.comment_cursor(doc, view.id).cloned(),
-            comments_generation: doc.review_comments_generation(),
-            review_diff: view
-                .diff_mode
-                .enabled()
-                .then(|| doc.review_diff_key())
-                .flatten(),
             gutters: view.gutters.clone(),
             tab_width: doc.tab_width(),
             indent_width: doc.indent_style.indent_width(doc.tab_width()),

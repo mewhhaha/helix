@@ -10,14 +10,13 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use helix_core::{encoding::Encoding, Rope};
-use helix_view::document::{
-    read_to_string,
-    review_comments::{
-        content_hash, default_author, CommentAnchor, CommentSide, ReviewSession, ReviewSnapshot,
-        ReviewStore,
-    },
-};
+mod anchor;
+mod store;
+
+use anchor::{CommentAnchor, CommentSide};
+use helix_view::document::read_to_string;
 use serde_json::{json, Value};
+use store::{content_hash, default_author, ReviewSession, ReviewSnapshot, ReviewStore};
 
 const HELP: &str = "\
 Local review threads for Helix and agents. All results are JSON.
@@ -366,8 +365,7 @@ fn add(args: &Arguments) -> Result<Value> {
 }
 
 fn list(args: &Arguments) -> Result<Value> {
-    let mut store = ReviewStore::default();
-    store.load(&args.source)?;
+    let store = ReviewStore::load(&args.source)?;
     ensure!(
         args.get("review").is_none() || args.get("all").is_none(),
         "Use --review or --all"

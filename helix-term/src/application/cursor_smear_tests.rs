@@ -753,62 +753,6 @@ async fn word_label_jump_that_scrolls_still_animates_to_the_new_cursor() -> anyh
 }
 
 #[tokio::test]
-async fn cursor_smear_follows_virtual_rows_and_the_rendered_comment_view() -> anyhow::Result<()> {
-    use helix_view::document::review_comments::{CommentAnchor, CommentSide};
-
-    let mut app = application(120, true).await?;
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("review.txt");
-    app.terminal.backend_mut().resize(80, 10);
-    let (view, doc) = current!(app.editor);
-    doc.set_path(Some(&path));
-    view.set_diff_mode(doc, true);
-    let id = doc.add_review_comment(CommentAnchor::new(
-        CommentSide::Current,
-        None,
-        doc.text().slice(..),
-        0..1,
-    ))?;
-    doc.set_review_comment_text(id, "comment line\n".repeat(16));
-    doc.save_review_comments()?;
-    app.editor.focus_review_message(id)?;
-    app.render().await;
-    let (view, doc) = current_ref!(app.editor);
-    let source_id = doc.id();
-    let source_selection = doc.selection(view.id).clone();
-    let old_offset = doc.view_offset(view.id);
-
-    let scrolloff = app.editor.config().scrolloff;
-    let (view, doc) = current!(app.editor);
-    assert!(view.move_diff_cursor(doc, true, 6));
-    view.ensure_cursor_in_view(doc, scrolloff);
-    app.render().await;
-    let (view, doc) = current_ref!(app.editor);
-    assert_eq!(doc.selection(view.id), &source_selection);
-    assert_ne!(doc.view_offset(view.id), old_offset);
-    assert!(
-        app.cursor_smear_frame.is_some(),
-        "moving within the comment must animate"
-    );
-
-    app.editor.enter_review_comment(id, None)?;
-    app.render().await;
-    let editable = app.editor.tree.get(app.editor.tree.focus);
-    assert_ne!(editable.doc, source_id);
-    let rendered = editable.review_view();
-    let source = &app.editor.documents[&source_id];
-    let expected = (
-        source_id,
-        source.view_offset(rendered.id),
-        rendered.inner_area(source),
-    );
-    let (identity, bounds) = app.cursor_smear_context().unwrap();
-    assert_eq!((identity.1, identity.2, bounds), expected);
-    assert!(app.close().await.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
 async fn scrolling_the_viewport_without_moving_the_document_cursor_resets_animation(
 ) -> anyhow::Result<()> {
     let mut app = application(120, true).await?;

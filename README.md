@@ -33,7 +33,7 @@ performance improvements throughout editing, rendering, and background work.
   cursor settles. The feature is opt-in; other terminals and sessions inside
   tmux, GNU Screen, or Zellij use the ordinary cursor.
 - **Tailwind CSS and LSP colors:** inline color swatches in both hover popups and
-  editor text, using the referenced text's background so diff and selection
+  editor text, using the referenced text's background so cursorline and selection
   highlighting stay visible. Hover previews recognize CSS
   colors, including hex, named colors, RGB/HSL, and modern Lab/LCH/OKLab/OKLCH
   values, plus Tailwind v4 resolved-color comments. Editor previews use colors
@@ -61,69 +61,10 @@ Cursor smear recorded in Ghostty with a 120 ms animation duration:
 
 ![Helix cursor smear moving through Rust code](./docs/demos/cursor-smear.gif)
 
-## Review mode
+## Local review CLI
 
-Use `z r` or `:review-mode` to toggle a Git diff in the current view
-(`:review-mode on` and `:review-mode off` also work). The default base is HEAD.
-Use `:review-mode main` or `:review-mode origin/main` to review the current buffer
-against the common ancestor of HEAD and that revision, like a pull request.
-This includes committed branch changes and unsaved edits while excluding changes
-made only on the target branch. `:review-mode HEAD` returns to local changes.
-The selected base is remembered for the buffer; repeat the revision command to
-refresh its pinned commit. These commands use local Git references.
-`:diff-mode` is an alias for `:review-mode`.
-
-Added and changed rows have a
-green background and a `+` gutter before the line numbers. Diff backgrounds cover
-the full row, including its gutters. Deleted rows use a red background and a
-`-` gutter. All deleted lines remain visible before the added lines.
-Deleted text uses a separate syntax pass over the original file, preserving
-multiline strings, comments, and embedded languages. Use `j`/`k` or the arrow
-keys to navigate onto deleted rows.
-Use `v` with character, word, or line movements to select old text, `x` to select
-lines, `%` to select the deleted block, and `y` or clipboard yank commands to
-copy it. Mouse dragging also selects old text. Selections stay within one deleted
-block. Review mode is read-only for the entire buffer, including current source
-rows. Editing, undo/redo, formatting, pasting, saving, and language-server edits
-are disabled while any view of the buffer is in review mode. Use `:review-mode off`
-to resume editing. Deleted lines follow horizontal scrolling and do not soft-wrap.
-Page Up/Down keep the cursor at the visible edge, including within deleted rows.
-Ctrl-U/D move the cursor with the viewport. Mouse scrolling can leave the cursor
-offscreen while reviewing deleted text; moving the cursor brings it back into view.
-While review mode is on, `]d`/`[d` jump through diff hunks and LSP diagnostics
-together; `[D`/`]D` go to the first/last stop. Each hunk is one stop, with deletions
-focused on their old text. Counts such as `3]d` skip multiple stops.
-Themes can customize the backgrounds with `ui.diff.added` and `ui.diff.deleted`.
-
-Use `Space c` in review mode to write an inline comment above the current line.
-Select characters or lines with `v` or `x` first to attach the comment to that
-range, including deleted text. Comments have no line numbers. Press `Esc` to
-save an insert-mode edit, or `Ctrl-c` to cancel it. Navigate onto a comment with
-`j`/`k` or the mouse and use normal Helix editing commands: selections,
-delete/change/replace, registers, paste, undo/redo and custom keymaps work within
-the comment. Normal-mode edits save automatically; `:write` also saves comments.
-`Space c` on a comment starts a reply. Use `:review-delete` to delete the focused
-message. Focusing a comment
-highlights its referenced text. Comment rows invert the editor's foreground and
-background colors by default; selections within them use the normal editor
-selection style.
-
-Comments are grouped into threads for a specific review target. Use
-`:review-reply` on a comment to add a reply, `:review-resolve` to resolve the
-thread, and `:review-reopen ID` to reopen it. Resolving hides all of a thread's
-inline messages. `:review-comments` lists the current review's open, resolved,
-and outdated threads; selecting a thread that cannot be displayed inline opens
-its full conversation. `:review-info` shows the target, commit references, PR
-identity, and focused message's author. These commands also accept thread IDs
-where applicable; reply bodies use the same normal editing commands as other
-comments. `:review-delete` removes one message; its remaining replies stay in
-the thread.
-
-Comments are stored beside the source in `filename.review.json`. Add
-`*.review.json` and `*.review.json.lock` to a project's `.gitignore` to keep them
-local; this fork already ignores both. The lock file serializes agent writes
-with editor saves. Source contents and undo history are unchanged. Themes can set
-`ui.review.comment`, `ui.review.comment.active`, and `ui.review.reference`.
+The standalone `hx review` commands store threads beside each source file in
+`filename.review.json`.
 
 The version 2 JSON records the selected target, its resolved commit, the merge
 base, the reviewed HEAD, and SHA-256 hashes of the actual current and base text.
@@ -163,12 +104,6 @@ keep their originals. Missing or ambiguous anchors are reported as outdated.
 `hx review --help` documents all options, including
 message editing, reopening, and removal. A fully deleted file can still receive
 base-side comments through its original path.
-
-Open the source in Helix and use `:review-mode origin/main --pr URL` with the
-same target and PR URL, or `z r` to resume the saved review. Agent updates reload
-while review mode is visible; active drafts retain conflict checks instead of
-being overwritten. Sidecars and CLI findings stay local; GitHub publication is
-a separate step.
 
 ## Performance improvements
 
@@ -246,7 +181,7 @@ your editing workload. See [building from source](./book/src/building-from-sourc
 for runtime setup, requirements, and training with your own projects.
 
 The [terminal smoke tests](./docs/CONTRIBUTING.md#terminal-smoke-tests) check
-cursor graphics, terminal fallback, and review mode through the real terminal
+cursor graphics and terminal fallback through the real terminal
 backend without requiring a display server.
 
 ![Screenshot](./screenshot.png)

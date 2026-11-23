@@ -40,7 +40,7 @@ use tokio::{
     time::{sleep, Duration, Instant, Sleep},
 };
 
-use anyhow::{anyhow, bail, Context, Error};
+use anyhow::{anyhow, bail, Error};
 
 pub use helix_core::diagnostic::Severity;
 use helix_core::{
@@ -62,8 +62,6 @@ use arc_swap::{
     access::{DynAccess, DynGuard},
     ArcSwap,
 };
-
-mod review_comments;
 
 pub const DIR_STACK_CAP: usize = 10;
 pub const DEFAULT_AUTO_SAVE_DELAY: u64 = 3000;
@@ -1480,7 +1478,6 @@ pub struct Editor {
     pub tree: Tree,
     pub next_document_id: DocumentId,
     pub documents: BTreeMap<DocumentId, Document>,
-    review_comment_buffers: HashMap<(DocumentId, u64), DocumentId>,
 
     // We Flatten<> to resolve the inner DocumentSavedEventFuture. For that we need a stream of streams, hence the Once<>.
     // https://stackoverflow.com/a/66875668
@@ -1488,7 +1485,6 @@ pub struct Editor {
     pub save_queue: SelectAll<Flatten<UnboundedReceiverStream<Once<DocumentSavedEventFuture>>>>,
     pub write_count: usize,
     vcs_tasks: FuturesUnordered<tokio::task::JoinHandle<Option<PreparedDocumentVcs>>>,
-    review_diff_tasks: FuturesUnordered<tokio::task::JoinHandle<PreparedReviewDiff>>,
 
     pub count: Option<std::num::NonZeroUsize>,
     pub selected_register: Option<char>,
@@ -1526,7 +1522,6 @@ pub struct Editor {
 
     pub idle_timer: Pin<Box<Sleep>>,
     redraw_timer: Pin<Box<Sleep>>,
-    pub(crate) review_comments_timer: Pin<Box<Sleep>>,
     last_motion: Option<Motion>,
     pub last_completion: Option<CompleteAction>,
     pub last_cwd: Option<PathBuf>,
@@ -1565,24 +1560,10 @@ struct PreparedDocumentVcs {
     cancel: helix_event::TaskHandle,
     diff_base: Option<helix_core::Rope>,
     head: Option<Arc<ArcSwap<Box<str>>>>,
-    review_revision: Option<helix_vcs::ReviewRevision>,
-}
-
-struct PreparedReviewDiff {
-    follow_session: Option<String>,
-    view: ViewId,
-    document: DocumentId,
-    path: PathBuf,
-    reference: String,
-    encoding: &'static helix_core::encoding::Encoding,
-    cancel: helix_event::TaskHandle,
-    pr: Option<String>,
-    result: anyhow::Result<Option<(helix_core::Rope, helix_vcs::ReviewRevision, bool)>>,
 }
 
 #[derive(Debug)]
 pub enum EditorEvent {
-    ReviewComments,
     DocumentSaved(DocumentSavedEventResult),
     ConfigEvent(ConfigEvent),
     LanguageServerMessage((LanguageServerId, Call)),
@@ -1664,12 +1645,10 @@ impl Editor {
             tree: Tree::new(area),
             next_document_id: DocumentId::default(),
             documents: BTreeMap::new(),
-            review_comment_buffers: HashMap::new(),
             saves: HashMap::new(),
             save_queue: SelectAll::new(),
             write_count: 0,
             vcs_tasks: FuturesUnordered::new(),
-            review_diff_tasks: FuturesUnordered::new(),
             count: None,
             selected_register: None,
             macro_recording: None,
@@ -1693,7 +1672,6 @@ impl Editor {
             autoinfo: None,
             idle_timer: Box::pin(sleep(conf.idle_timeout)),
             redraw_timer: Box::pin(sleep(Duration::MAX)),
-            review_comments_timer: Box::pin(sleep(Duration::MAX)),
             last_motion: None,
             last_completion: None,
             last_cwd: None,
@@ -2204,13 +2182,7 @@ impl Editor {
             let doc = doc_mut!(self, &view.doc);
             view.sync_changes(doc);
             view.gutters = config.gutters.clone();
-            view.ensure_cursor_in_view(doc, config.scrolloff);
-            if let Some(source) = view.review_source.as_mut() {
-                source.area = view.area;
-                let doc = doc_mut!(self, &source.doc);
-                source.gutters = config.gutters.clone();
-                source.ensure_cursor_in_view(doc, config.scrolloff);
-            }
+            view.ensure_cursor_in_view(doc, config.scrolloff)
         }
     }
 
@@ -2218,15 +2190,10 @@ impl Editor {
         let scrolloff = self.config().scrolloff;
         let view = self.tree.get_mut(current_view);
 
-        if let Some(doc) = self.documents.get_mut(&view.doc) {
-            view.unregister_review(doc);
-        }
-
         view.doc = doc_id;
         let doc = doc_mut!(self, &doc_id);
 
         doc.ensure_view_init(view.id);
-        view.register_review(doc);
         view.sync_changes(doc);
         doc.mark_as_focused();
 
@@ -2236,21 +2203,12 @@ impl Editor {
     pub fn switch(&mut self, id: DocumentId, action: Action) {
         use crate::tree::Layout;
 
-        let Some(target) = self.documents.get(&id) else {
+        if !self.documents.contains_key(&id) {
             log::error!("cannot switch to document that does not exist (anymore)");
-            return;
-        };
-        if target.review_comment_target().is_some() {
             return;
         }
 
         if !matches!(action, Action::Load) {
-            let view = self.tree.focus;
-            if let Err(error) = self.leave_review_comment(view) {
-                self.set_error(format!("Cannot save review comment: {error:#}"));
-                return;
-            }
-
             self.enter_normal_mode();
         }
 
@@ -2337,7 +2295,6 @@ impl Editor {
                 // initialize selection for view
                 let doc = doc_mut!(self, &id);
                 doc.ensure_view_init(view_id);
-                self.tree.get(view_id).register_review(doc);
                 doc.mark_as_focused();
                 focus_lost
             }
@@ -2355,12 +2312,8 @@ impl Editor {
     /// Generate an id for a new document and register it.
     fn new_document(&mut self, mut doc: Document) -> DocumentId {
         let id = self.next_document_id;
-        self.next_document_id = DocumentId(
-            self.next_document_id
-                .0
-                .checked_add(1)
-                .expect("Document IDs exhausted"),
-        );
+        // Safety: adding 1 from 1 is fine, practically impossible to reach usize max
+        self.next_document_id = DocumentId(id.0.checked_add(1).expect("Document IDs exhausted"));
         doc.id = id;
         self.documents.insert(id, doc);
 
@@ -2466,7 +2419,7 @@ impl Editor {
             if cancel.is_canceled() {
                 return None;
             }
-            let (diff_base, head, review_revision, trust_full) = providers
+            let (diff_base, head, trust_full) = providers
                 .prepare_vcs_with(
                     path.clone(),
                     move || {
@@ -2479,12 +2432,7 @@ impl Editor {
                         let diff_base = prepared
                             .diff_base
                             .and_then(|bytes| Document::decode_diff_base(bytes, encoding, cancel));
-                        (
-                            diff_base,
-                            prepared.head,
-                            prepared.review_revision,
-                            trust_full,
-                        )
+                        (diff_base, prepared.head, trust_full)
                     },
                 )
                 .await?;
@@ -2496,186 +2444,8 @@ impl Editor {
                 cancel,
                 diff_base,
                 head,
-                review_revision,
             })
         }));
-    }
-
-    pub fn request_review_diff(
-        &mut self,
-        view_id: ViewId,
-        reference: String,
-    ) -> anyhow::Result<()> {
-        self.request_review_with(view_id, reference, None)
-    }
-
-    pub fn request_review_with(
-        &mut self,
-        view_id: ViewId,
-        reference: String,
-        pr: Option<String>,
-    ) -> anyhow::Result<()> {
-        self.prepare_review_diff(view_id, reference, pr, None)
-    }
-
-    fn prepare_review_diff(
-        &mut self,
-        view_id: ViewId,
-        reference: String,
-        pr: Option<String>,
-        follow_session: Option<String>,
-    ) -> anyhow::Result<()> {
-        let view = self.tree.get(view_id);
-        let document = if follow_session.is_some() {
-            view.review_view().doc
-        } else {
-            view.doc
-        };
-        let doc = self.documents.get_mut(&document).unwrap();
-        let path = doc
-            .path()
-            .context("Git review requires a file-backed buffer")?
-            .to_owned();
-        let encoding = doc.encoding();
-        let workspace = doc.workspace_root().to_owned();
-        let workspace_trust = self.workspace_trust.clone();
-        let cancel = doc.review_diff_controller.restart();
-        let providers = self.diff_providers.clone();
-        self.set_status(format!("Loading diff against {reference}…"));
-        self.review_diff_tasks.push(tokio::spawn(async move {
-            let result = providers
-                .prepare_review_with(
-                    path.clone(),
-                    reference.clone(),
-                    move || {
-                        workspace_trust
-                            .query(&workspace, TrustQuery::Git)
-                            .is_trusted()
-                    },
-                    cancel.clone(),
-                    move |prepared, cancel, trust_full| {
-                        let base = Document::decode_diff_base(prepared.bytes, encoding, cancel)
-                            .context("Cannot decode Git review baseline")?;
-                        Ok((base, prepared.revision, trust_full))
-                    },
-                )
-                .await
-                .and_then(Option::transpose);
-            PreparedReviewDiff {
-                follow_session,
-                view: view_id,
-                document,
-                path,
-                reference,
-                encoding,
-                cancel,
-                pr,
-                result,
-            }
-        }));
-        Ok(())
-    }
-
-    fn apply_prepared_review_diff(&mut self, prepared: PreparedReviewDiff) -> bool {
-        let Some(view) = self.tree.try_get(prepared.view) else {
-            return false;
-        };
-        let Some(doc) = self.documents.get_mut(&prepared.document) else {
-            return false;
-        };
-        let view = if prepared.follow_session.is_some() {
-            view.review_view()
-        } else {
-            view
-        };
-        if prepared.cancel.is_canceled()
-            || view.doc != prepared.document
-            || doc.path() != Some(prepared.path.as_path())
-        {
-            return false;
-        }
-        let (base, revision, trust_full) = match prepared.result {
-            Ok(Some(result)) => result,
-            Ok(None) => return false,
-            Err(err) => {
-                self.set_error(format!(
-                    "Cannot review against {}: {err:#}",
-                    prepared.reference
-                ));
-                return true;
-            }
-        };
-        let current_trust = self
-            .workspace_trust
-            .query(doc.workspace_root(), TrustQuery::Git)
-            .is_trusted();
-        if trust_full != current_trust || !std::ptr::eq(prepared.encoding, doc.encoding()) {
-            if let Err(err) = self.prepare_review_diff(
-                prepared.view,
-                prepared.reference,
-                prepared.pr,
-                prepared.follow_session,
-            ) {
-                self.set_error(err.to_string());
-            }
-            return true;
-        }
-        if let Some(id) = &prepared.follow_session {
-            // Validate against the session the editor has actually loaded. Leave any
-            // later disk change for the next poll so it can reconcile that snapshot too.
-            if !doc.review_session().is_some_and(|session| {
-                let snapshot = &session.snapshot;
-                session.id == *id
-                    && snapshot.head_commit.as_deref() == Some(&revision.head_commit)
-                    && snapshot.target_commit.as_deref() == Some(&revision.target_commit)
-                    && snapshot.base_commit.as_deref() == Some(&revision.base_commit)
-                    && snapshot.content_hash
-                        == crate::document::review_comments::content_hash(doc.text().slice(..))
-                    && snapshot.base_content_hash.as_ref().is_none_or(|hash| {
-                        *hash == crate::document::review_comments::content_hash(base.slice(..))
-                    })
-            }) {
-                self.set_error("Review changed again; refresh the source and review baseline");
-                return true;
-            }
-            // A comment editor may have opened since preparation began. Update its
-            // source baseline without touching the current mode, draft, or selection.
-            doc.set_review_diff_base(prepared.reference, base);
-            doc.set_review_revision(revision);
-            doc.accept_review_snapshot();
-            return true;
-        }
-        let status = format!(
-            "Review mode enabled against {} ({})",
-            prepared.reference,
-            &revision.base_commit[..revision.base_commit.len().min(8)]
-        );
-        if self.tree.focus == prepared.view && self.mode == Mode::Insert {
-            self.enter_normal_mode();
-        }
-        let doc = self.documents.get_mut(&prepared.document).unwrap();
-        doc.set_review_diff_base(prepared.reference, base);
-        doc.set_review_revision(revision);
-        if let Err(error) = doc.begin_review_session(prepared.pr) {
-            self.set_error(format!("Cannot select review: {error:#}"));
-            return true;
-        }
-        let view = self.tree.get_mut(prepared.view);
-        view.set_diff_mode(doc, true);
-        view.diff_mode.clear_cursor();
-        let mut offset = doc.view_offset(view.id);
-        offset.vertical_offset = 0;
-        doc.set_view_offset(view.id, offset);
-        view.diff_mode.hold_scroll(doc, view.id);
-        self.reset_review_comments_timer();
-        self.set_status(status);
-        true
-    }
-
-    pub fn cancel_review_diff(&mut self, document: DocumentId) {
-        if let Some(doc) = self.documents.get_mut(&document) {
-            doc.review_diff_controller.cancel();
-        }
     }
 
     fn apply_prepared_vcs(&mut self, prepared: PreparedDocumentVcs) -> bool {
@@ -2695,49 +2465,21 @@ impl Editor {
         }
         // Only the Git baseline was captured by the worker. The differ compares
         // it against the current text, including edits made while loading.
-        doc.local_review_revision = prepared.review_revision;
         doc.set_diff_base_rope(prepared.diff_base);
         doc.set_version_control_head(prepared.head);
         true
     }
 
     pub fn close(&mut self, id: ViewId) {
-        if let Err(error) = self.close_view(id, false) {
-            self.set_error(format!("Cannot save review comment: {error:#}"));
-        }
-    }
-
-    pub fn close_view(&mut self, id: ViewId, force: bool) -> anyhow::Result<()> {
-        self.finish_review_comment_on_close(id, force)?;
         // Remove selections for the closed view on all documents.
-        for doc in self.documents.values_mut() {
+        for doc in self.documents_mut() {
             doc.remove_view(id);
         }
         self.tree.remove(id);
         self._refresh();
-        Ok(())
     }
 
     pub fn close_document(&mut self, doc_id: DocumentId, force: bool) -> Result<(), CloseError> {
-        let doc_id = self
-            .documents
-            .get(&doc_id)
-            .and_then(Document::review_comment_target)
-            .map_or(doc_id, |(source, _)| source);
-        let views: Vec<_> = self
-            .tree
-            .views()
-            .filter(|(view, _)| {
-                view.review_source
-                    .as_ref()
-                    .is_some_and(|source| source.doc == doc_id)
-            })
-            .map(|(view, _)| view.id)
-            .collect();
-        for view in views {
-            self.finish_review_comment_on_close(view, force)
-                .map_err(CloseError::SaveError)?;
-        }
         let doc = match self.documents.get(&doc_id) {
             Some(doc) => doc,
             None => return Err(CloseError::DoesNotExist),
@@ -2745,8 +2487,6 @@ impl Editor {
         if !force && doc.is_modified() {
             return Err(CloseError::BufferModified(doc.display_name().into_owned()));
         }
-
-        self.remove_review_comment_buffers(doc_id, None);
 
         // This will also disallow any follow-up writes
         self.saves.remove(&doc_id);
@@ -2866,10 +2606,6 @@ impl Editor {
             return;
         }
 
-        if let Err(error) = self.leave_review_comment(self.tree.focus) {
-            self.set_error(format!("Cannot save review comment: {error:#}"));
-            return;
-        }
         // Reset mode to normal and ensure any pending changes are committed in the old document.
         self.enter_normal_mode();
         let (view, doc) = current!(self);
@@ -2937,16 +2673,12 @@ impl Editor {
 
     #[inline]
     pub fn documents(&self) -> impl Iterator<Item = &Document> {
-        self.documents
-            .values()
-            .filter(|doc| doc.review_comment_target().is_none())
+        self.documents.values()
     }
 
     #[inline]
     pub fn documents_mut(&mut self) -> impl Iterator<Item = &mut Document> {
-        self.documents
-            .values_mut()
-            .filter(|doc| doc.review_comment_target().is_none())
+        self.documents.values_mut()
     }
 
     pub fn document_by_path<P: AsRef<Path>>(&self, path: P) -> Option<&Document> {
@@ -3016,8 +2748,7 @@ impl Editor {
     /// or `None` if the primary cursor is not visible on screen.
     pub fn cursor(&self) -> (Option<Position>, CursorKind) {
         let config = self.config();
-        let view = view!(self).review_view();
-        let doc = &self.documents[&view.doc];
+        let (view, doc) = current_ref!(self);
         if let Some(mut pos) = self.cursor_cache.get(view, doc) {
             let inner = view.inner_area(doc);
             pos.col += inner.x as usize;
@@ -3091,16 +2822,6 @@ impl Editor {
                         Err(err) => log::error!("VCS preparation failed: {err}"),
                     }
                 }
-                Some(result) = self.review_diff_tasks.next() => {
-                    match result {
-                        Ok(prepared) => {
-                            if self.apply_prepared_review_diff(prepared) {
-                                return EditorEvent::Redraw;
-                            }
-                        }
-                        Err(err) => log::error!("Git review preparation failed: {err}"),
-                    }
-                }
                 Some(message) = self.language_servers.incoming.next(), if poll_lsp => {
                     return EditorEvent::LanguageServerMessage(message)
                 }
@@ -3129,10 +2850,6 @@ impl Editor {
                 _ = &mut self.redraw_timer  => {
                     self.redraw_timer.as_mut().reset(Instant::now() + Duration::from_secs(86400 * 365 * 30));
                     return EditorEvent::Redraw
-                }
-                _ = &mut self.review_comments_timer => {
-                    self.reset_review_comments_timer();
-                    return EditorEvent::ReviewComments
                 }
                 _ = &mut self.idle_timer  => {
                     return EditorEvent::IdleTimer
@@ -3318,11 +3035,7 @@ impl CursorCache {
 
         let text = doc.text().slice(..);
         let cursor = doc.selection(view.id).primary().cursor(text);
-        let res = if view.diff_mode.cursor(doc, view.id).is_some() {
-            view.diff_cursor_screen_coords(doc)
-        } else {
-            view.screen_coords_at_pos(doc, text, cursor)
-        };
+        let res = view.screen_coords_at_pos(doc, text, cursor);
         self.set(res);
         res
     }
@@ -3391,398 +3104,7 @@ mod vcs_loading_tests {
             cancel: doc.vcs_controller.restart(),
             diff_base: Some(Rope::from_str("committed\n")),
             head: Some(Arc::new(ArcSwap::from_pointee("main".into()))),
-            review_revision: None,
         }
-    }
-
-    fn prepared_review(editor: &mut Editor, document: DocumentId) -> PreparedReviewDiff {
-        let doc = editor.documents.get_mut(&document).unwrap();
-        PreparedReviewDiff {
-            follow_session: None,
-            view: editor.tree.focus,
-            document,
-            path: doc.path().unwrap().to_owned(),
-            reference: "main".into(),
-            pr: None,
-            encoding: UTF_8,
-            cancel: doc.review_diff_controller.restart(),
-            result: Ok(Some((
-                Rope::from_str("shared baseline\n"),
-                helix_vcs::ReviewRevision {
-                    base_commit: "0123456789abcdef".into(),
-                    ..helix_vcs::ReviewRevision::default()
-                },
-                true,
-            ))),
-        }
-    }
-
-    #[tokio::test]
-    async fn diff_read_only_state_follows_splits_buffer_switches_and_view_closure() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut editor = editor();
-        let first_doc = document(&mut editor, &dir.path().join("first.txt"));
-        let second_doc = document(&mut editor, &dir.path().join("second.txt"));
-        editor.switch(first_doc, Action::VerticalSplit);
-        let first = editor.tree.focus;
-        {
-            let view = editor.tree.get_mut(first);
-            let doc = editor.documents.get_mut(&first_doc).unwrap();
-            view.set_diff_mode(doc, true);
-        }
-        editor.switch(first_doc, Action::VerticalSplit);
-        let second = editor.tree.focus;
-        assert_ne!(first, second);
-        editor.close(first);
-        assert!(editor.documents[&first_doc].is_diff_mode_read_only());
-        editor.switch(second_doc, Action::Replace);
-        assert!(!editor.documents[&first_doc].is_diff_mode_read_only());
-        assert!(editor.documents[&second_doc].is_diff_mode_read_only());
-        editor.switch(first_doc, Action::Load);
-        assert!(!editor.documents[&first_doc].is_diff_mode_read_only());
-        editor.close(second);
-        assert!(!editor.documents[&second_doc].is_diff_mode_read_only());
-    }
-
-    #[tokio::test]
-    async fn diff_read_only_rejects_lsp_text_and_file_edits_without_affecting_other_buffers() {
-        use crate::handlers::lsp::ApplyEditErrorKind;
-        use helix_lsp::{lsp, OffsetEncoding};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reviewed.txt");
-        let other = dir.path().join("other.txt");
-        std::fs::write(&path, "committed\n").unwrap();
-        std::fs::write(&other, "other\n").unwrap();
-        let uri = lsp::Url::from_file_path(&path).unwrap();
-        let other_uri = lsp::Url::from_file_path(&other).unwrap();
-        let mut editor = editor();
-        let id = document(&mut editor, &path);
-        editor.switch(id, Action::VerticalSplit);
-        let view_id = editor.tree.focus;
-        editor
-            .tree
-            .get_mut(view_id)
-            .set_diff_mode(editor.documents.get_mut(&id).unwrap(), true);
-        let edits = |uri: lsp::Url, end: u32| lsp::WorkspaceEdit {
-            changes: Some(HashMap::from([(
-                uri,
-                vec![lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, end)),
-                    new_text: "server edit".into(),
-                }],
-            )])),
-            ..Default::default()
-        };
-        let reviewed_edit = edits(uri.clone(), 9);
-        let error = editor
-            .apply_workspace_edit(OffsetEncoding::Utf16, &reviewed_edit)
-            .unwrap_err();
-        assert!(matches!(error.kind, ApplyEditErrorKind::DiffModeReadOnly));
-        for op in [
-            lsp::ResourceOp::Create(lsp::CreateFile {
-                uri: uri.clone(),
-                options: Some(lsp::CreateFileOptions {
-                    overwrite: Some(true),
-                    ignore_if_exists: None,
-                }),
-                annotation_id: None,
-            }),
-            lsp::ResourceOp::Delete(lsp::DeleteFile {
-                uri: uri.clone(),
-                options: None,
-            }),
-            lsp::ResourceOp::Rename(lsp::RenameFile {
-                old_uri: uri.clone(),
-                new_uri: other_uri.clone(),
-                options: None,
-                annotation_id: None,
-            }),
-            lsp::ResourceOp::Rename(lsp::RenameFile {
-                old_uri: other_uri.clone(),
-                new_uri: uri.clone(),
-                options: Some(lsp::RenameFileOptions {
-                    overwrite: Some(true),
-                    ignore_if_exists: None,
-                }),
-                annotation_id: None,
-            }),
-            lsp::ResourceOp::Delete(lsp::DeleteFile {
-                uri: lsp::Url::from_file_path(dir.path()).unwrap(),
-                options: Some(lsp::DeleteFileOptions {
-                    recursive: Some(true),
-                    ignore_if_not_exists: None,
-                    annotation_id: None,
-                }),
-            }),
-        ] {
-            let edit = lsp::WorkspaceEdit {
-                document_changes: Some(lsp::DocumentChanges::Operations(vec![
-                    lsp::DocumentChangeOperation::Op(op),
-                ])),
-                ..Default::default()
-            };
-            let error = editor
-                .apply_workspace_edit(OffsetEncoding::Utf16, &edit)
-                .unwrap_err();
-            assert!(matches!(error.kind, ApplyEditErrorKind::DiffModeReadOnly));
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "committed\n");
-            assert_eq!(std::fs::read_to_string(&other).unwrap(), "other\n");
-        }
-        editor
-            .apply_workspace_edit(OffsetEncoding::Utf16, &edits(other_uri, 5))
-            .unwrap();
-        let other_id = editor.document_id_by_path(&other).unwrap();
-        assert_eq!(
-            editor.documents[&other_id].text().to_string(),
-            "server edit\n"
-        );
-        assert_eq!(editor.documents[&id].text().to_string(), "committed\n");
-        editor
-            .tree
-            .get_mut(view_id)
-            .set_diff_mode(editor.documents.get_mut(&id).unwrap(), false);
-        editor
-            .apply_workspace_edit(OffsetEncoding::Utf16, &reviewed_edit)
-            .unwrap();
-        assert_eq!(editor.documents[&id].text().to_string(), "server edit\n");
-    }
-
-    #[tokio::test]
-    async fn review_poll_waits_for_an_explicit_target_change() {
-        use crate::document::review_comments::ReviewStore;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.txt");
-        let mut editor = editor();
-        let id = document(&mut editor, &path);
-        editor.switch(id, Action::VerticalSplit);
-        let initial = prepared_review(&mut editor, id);
-        assert!(editor.apply_prepared_review_diff(initial));
-        editor
-            .document_mut(id)
-            .unwrap()
-            .save_review_comments()
-            .unwrap();
-
-        let mut explicit = prepared_review(&mut editor, id);
-        explicit.reference = "other-ref".into();
-        ReviewStore::transaction(&path, |store| {
-            let mut session = store.active().unwrap().clone();
-            session.snapshot.target_commit = Some("changed on disk".into());
-            store.select(session);
-            Ok(())
-        })
-        .unwrap();
-        assert!(!editor.reload_review_comments());
-        assert!(!explicit.cancel.is_canceled());
-        assert!(editor.apply_prepared_review_diff(explicit));
-        assert_eq!(
-            editor.documents[&id].review_diff_reference(),
-            Some("other-ref")
-        );
-    }
-
-    #[tokio::test]
-    async fn review_poll_follows_a_migrated_session_and_clamps_its_focused_message() {
-        use crate::document::review_comments::{
-            CommentAnchor, CommentSide, ReviewSession, ReviewStore,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.txt");
-        let mut editor = editor();
-        let id = document(&mut editor, &path);
-        editor.switch(id, Action::VerticalSplit);
-        let view_id = editor.tree.focus;
-        let doc = editor.documents.get_mut(&id).unwrap();
-        editor.tree.get_mut(view_id).set_diff_mode(doc, true);
-        doc.begin_review_session(None).unwrap();
-        let anchor = CommentAnchor::new(CommentSide::Current, None, doc.text().slice(..), 0..4);
-        let message = doc.add_review_comment(anchor).unwrap();
-        doc.set_review_comment_text(message, "long comment".into());
-        doc.save_review_comments().unwrap();
-        let previous = doc.review_session().unwrap().clone();
-        editor.tree.get_mut(view_id).diff_mode.set_comment_cursor(
-            doc,
-            view_id,
-            message,
-            Range::point(7),
-        );
-        let canonical = ReviewStore::transaction(&path, |store| {
-            let mut snapshot = previous.snapshot.clone();
-            snapshot.head_commit = Some("abcdef".into());
-            let migrated =
-                ReviewSession::new(previous.target.clone(), Some("main".into()), None, snapshot);
-            let canonical = store.select(migrated);
-            store.set_text(message, "ok".into());
-            Ok(canonical)
-        })
-        .unwrap();
-        assert_ne!(previous.id, canonical);
-        assert!(editor.reload_review_comments());
-        let doc = editor.document(id).unwrap();
-        assert_eq!(doc.review_session().unwrap().id, canonical);
-        assert!(doc.review_diff_controller.is_running());
-        let cursor = editor
-            .tree
-            .get(view_id)
-            .diff_mode
-            .comment_cursor(doc, view_id)
-            .unwrap();
-        assert_eq!(cursor.range, Range::point(2));
-    }
-
-    #[tokio::test]
-    async fn passive_review_completion_preserves_an_open_comment_editor() {
-        use crate::document::review_comments::{CommentAnchor, CommentSide};
-        let dir = tempfile::tempdir().unwrap();
-        let mut editor = editor();
-        let id = document(&mut editor, &dir.path().join("file.txt"));
-        editor.switch(id, Action::VerticalSplit);
-        let initial = prepared_review(&mut editor, id);
-        assert!(editor.apply_prepared_review_diff(initial));
-        let source = editor.document_mut(id).unwrap();
-        let anchor = CommentAnchor::new(CommentSide::Current, None, source.text().slice(..), 0..4);
-        let message = source.add_review_comment(anchor).unwrap();
-        source.save_review_comments().unwrap();
-        let session = source.review_session().unwrap().id.clone();
-        let generation = source.review_diff_generation();
-        let mut refresh = prepared_review(&mut editor, id);
-        refresh.follow_session = Some(session);
-        editor.focus_review_message(message).unwrap();
-        editor.enter_review_comment(message, None).unwrap();
-        editor.mode = Mode::Insert;
-        let editable = editor.tree.get(editor.tree.focus).doc;
-        assert!(editor.apply_prepared_review_diff(refresh));
-        assert_ne!(editor.documents[&id].review_diff_generation(), generation);
-        assert_eq!(editor.mode, Mode::Insert);
-        assert_eq!(editor.tree.get(editor.tree.focus).doc, editable);
-        assert_eq!(editor.tree.get(editor.tree.focus).review_view().doc, id);
-    }
-
-    #[tokio::test]
-    async fn prepared_review_rejects_superseded_canceled_renamed_and_closed_requests() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut editor = editor();
-        let id = document(&mut editor, &dir.path().join("file.txt"));
-        editor.switch(id, Action::VerticalSplit);
-        let older = prepared_review(&mut editor, id);
-        let current = prepared_review(&mut editor, id);
-        assert!(!editor.apply_prepared_review_diff(older));
-        assert!(editor.documents[&id].review_diff_reference().is_none());
-        assert!(editor.apply_prepared_review_diff(current));
-        assert!(editor.tree.get(editor.tree.focus).diff_mode.enabled());
-        assert_eq!(editor.documents[&id].review_diff_reference(), Some("main"));
-
-        let canceled = prepared_review(&mut editor, id);
-        editor.cancel_review_diff(id);
-        editor
-            .tree
-            .get_mut(editor.tree.focus)
-            .set_diff_mode(editor.documents.get_mut(&id).unwrap(), false);
-        assert!(!editor.apply_prepared_review_diff(canceled));
-        assert!(!editor.tree.get(editor.tree.focus).diff_mode.enabled());
-        assert_eq!(editor.documents[&id].review_diff_reference(), Some("main"));
-
-        let old_path = prepared_review(&mut editor, id);
-        editor
-            .documents
-            .get_mut(&id)
-            .unwrap()
-            .set_path(Some(&dir.path().join("renamed.txt")));
-        assert!(!editor.apply_prepared_review_diff(old_path));
-        assert!(editor.documents[&id].review_diff_reference().is_none());
-
-        let switched = prepared_review(&mut editor, id);
-        let other = document(&mut editor, &dir.path().join("other.txt"));
-        editor.switch(other, Action::Replace);
-        assert!(!editor.apply_prepared_review_diff(switched));
-        assert!(editor.documents[&other].review_diff_reference().is_none());
-        editor.switch(id, Action::Replace);
-        let closed = prepared_review(&mut editor, id);
-        editor.documents.remove(&id);
-        assert!(!editor.apply_prepared_review_diff(closed));
-    }
-
-    #[tokio::test]
-    async fn prepared_review_compares_latest_edits_and_errors_preserve_the_previous_base() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut editor = editor();
-        let id = document(&mut editor, &dir.path().join("file.txt"));
-        editor.switch(id, Action::VerticalSplit);
-        let vcs = prepared(&mut editor, id);
-        assert!(editor.apply_prepared_vcs(vcs));
-        let result = prepared_review(&mut editor, id);
-        let view = editor.tree.focus;
-        let doc = editor.documents.get_mut(&id).unwrap();
-        let transaction = Transaction::change(
-            doc.text(),
-            [(0, 9, Some("unsaved edit".into()))].into_iter(),
-        );
-        assert!(doc.apply(&transaction, view));
-        assert!(editor.apply_prepared_review_diff(result));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let ready = {
-                    let diff = editor.documents[&id].review_diff_handle().unwrap().load();
-                    diff.diff_base() == "shared baseline\n" && diff.doc() == "unsaved edit\n"
-                };
-                if ready {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let previous = editor.documents[&id].review_diff_key();
-        let mut invalid = prepared_review(&mut editor, id);
-        invalid.reference = "unknown-branch".into();
-        invalid.result = Err(anyhow!("Cannot resolve Git revision 'unknown-branch'"));
-        assert!(editor.apply_prepared_review_diff(invalid));
-        assert!(editor.is_err());
-        assert!(editor
-            .get_status()
-            .unwrap()
-            .0
-            .contains("Cannot review against unknown-branch"));
-        assert!(editor.tree.get(view).diff_mode.enabled());
-        assert_eq!(editor.documents[&id].review_diff_key(), previous);
-        assert_eq!(editor.documents[&id].review_diff_reference(), Some("main"));
-        assert_eq!(editor.documents[&id].text().to_string(), "unsaved edit\n");
-        assert_eq!(
-            editor.documents[&id]
-                .diff_handle()
-                .unwrap()
-                .load()
-                .diff_base()
-                .to_string(),
-            "committed\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn prepared_review_rechecks_trust_and_encoding_before_applying() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut editor = editor();
-        let id = document(&mut editor, &dir.path().join("file.txt"));
-        editor.switch(id, Action::VerticalSplit);
-        let result = prepared_review(&mut editor, id);
-        editor.workspace_trust = WorkspaceTrust::new(Default::default());
-        assert!(editor.apply_prepared_review_diff(result));
-        assert!(editor.documents[&id].review_diff_reference().is_none());
-        assert!(!editor.tree.get(editor.tree.focus).diff_mode.enabled());
-
-        editor.workspace_trust = WorkspaceTrust::fully_trusted();
-        let result = prepared_review(&mut editor, id);
-        editor
-            .documents
-            .get_mut(&id)
-            .unwrap()
-            .set_encoding("windows-1252")
-            .unwrap();
-        assert!(editor.apply_prepared_review_diff(result));
-        assert!(editor.documents[&id].review_diff_reference().is_none());
-        assert!(!editor.tree.get(editor.tree.focus).diff_mode.enabled());
     }
 
     #[tokio::test]

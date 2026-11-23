@@ -11,7 +11,6 @@ import codecs
 from dataclasses import dataclass
 import errno
 import fcntl
-import json
 import os
 from pathlib import Path
 import pty
@@ -19,7 +18,6 @@ import re
 import select
 import signal
 import struct
-import subprocess
 import tempfile
 import termios
 import time
@@ -28,7 +26,6 @@ import zlib
 
 
 ROOT = Path(__file__).resolve().parent.parent
-READ_ONLY = "Review mode is read-only; use :review-mode off to edit"
 CSI = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])")
 
 
@@ -292,30 +289,17 @@ class Screen:
 class Editor:
     def __init__(self, binary, fixture, term, program, multiplexed=False, version=None):
         self.fixture = fixture
-        self.launch = binary, term, program, multiplexed, version
-        self.source = fixture / "example.rs"
-        base = "fn main() {\n    let old_name = 1;\n" + "".join(
+        source_path = fixture / "example.rs"
+        source = "fn main() {\n    let new_name = 1;\n" + "".join(
             f'    let example_{index} = demo_value("some text");\n' for index in range(17)
         ) + "}\n"
-        self.current = base.replace("old_name", "new_name")
-        self.source.write_text(base)
-        subprocess.run(["git", "init", "-q", "-b", "main", str(fixture)], check=True)
-        subprocess.run(["git", "add", "example.rs"], cwd=fixture, check=True)
-        subprocess.run(["git", "-c", "user.name=Terminal test", "-c",
-                        "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-                        "commit", "-qm", "baseline"], cwd=fixture, check=True)
-        self.source.write_text(self.current)
+        source_path.write_text(source)
         theme = fixture / "config/helix/themes/terminal-smoke.toml"
         theme.parent.mkdir(parents=True)
         theme.write_text('''"ui.background" = { bg = "#202020" }
 "ui.text" = { fg = "#eeeeee" }
-"ui.diff.added" = { bg = "#204020" }
-"ui.diff.deleted" = { bg = "#402020" }
 "ui.selection" = { bg = "#303030" }
 "ui.cursor" = { bg = "#ffeeaa" }
-"ui.review.comment" = { bg = "#202830" }
-"ui.review.comment.active" = { bg = "#304050" }
-"ui.review.reference" = { bg = "#404060" }
 ''')
         config = fixture / "config.toml"
         config.write_text('''theme = "terminal-smoke"
@@ -337,14 +321,7 @@ max-distance = 40
 [keys.normal]
 "C-l" = ":redraw"
 ''')
-        self.start()
-
-    def start(self):
-        binary, term, program, multiplexed, version = self.launch
-        fixture = self.fixture
-        config = fixture / "config.toml"
         self.screen = Screen()
-        self.raw = bytearray()
         self.status = None
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -362,13 +339,8 @@ max-distance = 40
             if multiplexed:
                 os.environ["TMUX"] = "/tmp/terminal-smoke,0,0"
             os.execv(str(binary), [str(binary), "--config", str(config),
-                                  "--log", str(fixture / "helix.log"), self.source.name])
+                                  "--log", str(fixture / "helix.log"), source_path.name])
         self.set_size(24, 80, 10, 20)
-
-    def reopen(self):
-        self.close()
-        self.start()
-        self.wait_for(lambda: "fn main()" in self.screen.text(), "reopened document")
 
     def set_size(self, rows, columns, cell_width, cell_height):
         self.screen.resize(rows, columns, cell_width, cell_height)
@@ -387,9 +359,6 @@ max-distance = 40
                     break
                 if not data:
                     break
-                self.raw.extend(data)
-                if len(self.raw) > 2 * 1024 * 1024:
-                    del self.raw[:-2 * 1024 * 1024]
                 self.screen.feed(data, self.fd)
 
     def wait_for(self, predicate, description, timeout=3):
@@ -440,116 +409,6 @@ max-distance = 40
                 self.status = status
                 return
         raise AssertionError("hx did not exit")
-
-    def check_review(self):
-        self.keys("ggzr")
-        assert "[readonly]" in self.screen.text(), self.screen.text()
-        assert "old_name" in self.screen.text() and "new_name" in self.screen.text()
-        for text, sign, background in [("old_name", "-", [64, 32, 32]),
-                                       ("new_name", "+", [32, 64, 32])]:
-            row = next(row for row in self.screen.cells if text in "".join(cell[0] for cell in row))
-            assert row[0] == (sign, background) and row[-1][1] == background, row
-        for keys in ("i", "d", "p", "u"):
-            self.keys(keys)
-            assert READ_ONLY in self.screen.text(), f"{keys}:\n{self.screen.text()}"
-        for command in ("sort", "mv moved.rs", "encoding utf-16", "clipboard-paste-replace",
-                        "lsp-workspace-command anything", "write!"):
-            self.command(command)
-            assert READ_ONLY in self.screen.text(), f"{command}:\n{self.screen.text()}"
-        assert not (self.fixture / "moved.rs").exists()
-        self.command("encoding")
-        assert "utf-8" in self.screen.text().lower() and READ_ONLY not in self.screen.text()
-        self.command("line-ending")
-        assert READ_ONLY not in self.screen.text(), self.screen.text()
-        self.keys("gg[D")
-        assert self.screen.lines()[self.screen.y].startswith("-"), self.screen.text()
-        self.keys("vx")
-        self.keys("zr")
-        assert "[readonly]" not in self.screen.text() and "old_name" not in self.screen.text()
-        self.keys("\x1b")
-        self.keys("vzr")
-        assert "[readonly]" in self.screen.text(), self.screen.text()
-        self.keys("zr")
-        self.keys("\x1b")
-        self.keys("Zr\x1b")
-        assert "[readonly]" in self.screen.text(), self.screen.text()
-        self.keys("Zr\x1b")
-        assert "[readonly]" not in self.screen.text(), self.screen.text()
-        self.keys("ggiEDITABLE \x1b")
-        assert "EDITABLE" in self.screen.text(), self.screen.text()
-        assert self.source.read_text() == self.current, "review changed the source file"
-
-    def check_comments(self):
-        sidecar = self.source.with_name(self.source.name + ".review.json")
-
-        def comments():
-            data = json.loads(sidecar.read_text())
-            if data["version"] == 1:
-                return data["comments"]
-            return [dict(message, anchor=thread["anchor"]) for thread in data["threads"] for message in thread["messages"]]
-
-        def row_containing(text):
-            return next(row for row in self.screen.cells if text in "".join(cell[0] for cell in row))
-
-        self.keys("ggzr c")
-        assert " INS " in self.screen.text(), self.screen.text()
-        self.keys("Line note\rSecond row\x1b")
-        assert comments()[0]["anchor"]["quote"] == "fn main() {\n"
-        assert comments()[0]["text"] == "Line note\nSecond row"
-        row = row_containing("Line note")
-        assert "".join(cell[0] for cell in row[:7]).strip() == "", "comment has a gutter label"
-        assert row[0][1] == [48, 64, 80] and row[-1][1] == [48, 64, 80]
-        assert self.screen.text().index("Line note") < self.screen.text().index("fn main()")
-        self.reopen()
-        self.keys("ggzr")
-        self.wait_for(lambda: "Line note" in self.screen.text(), "saved review comment")
-        self.keys("k")
-        assert "Second row" in self.screen.lines()[self.screen.y], self.screen.text()
-        assert row_containing("Line note")[0][1] == [48, 64, 80]
-        self.keys("j")
-        assert row_containing("Line note")[0][1] == [32, 40, 48], "comment remained active"
-
-        self.command("goto 2")
-        self.keys("8lv7l c")
-        self.keys("Range note\x1b")
-        assert comments()[1]["anchor"]["quote"] == "new_name", comments()
-        row = row_containing("new_name")
-        start = "".join(cell[0] for cell in row).index("new_name")
-        assert all(cell[1] == [64, 64, 96] for cell in row[start:start + 8]), row
-        assert row[start - 1][1] == [32, 64, 32], "character anchor tinted the whole line"
-        self.command("goto 2")
-        self.keys("8lv7l c")
-        self.keys("Related note\x1b")
-        assert row_containing("Range note")[0][1] == [48, 64, 80], "related comment was not highlighted"
-        self.command("review-delete")
-        assert len(comments()) == 2
-        self.command("goto 2")
-        self.keys("k")
-        self.command("review-delete")
-        assert len(comments()) == 1, comments()
-
-        self.keys("gg[D8lv7l c")
-        self.keys("Old note\x1b")
-        assert comments()[1]["anchor"]["side"] == "base"
-        assert comments()[1]["anchor"]["quote"] == "old_name", comments()
-        assert self.screen.text().index("Old note") < self.screen.text().index("old_name")
-        self.keys("A edited\x1b")
-        assert comments()[1]["text"] == "Old note edited", comments()
-        self.keys("%d")
-        assert comments()[1]["text"] == "", "normal-mode delete did not edit the comment"
-        self.keys("u")
-        assert comments()[1]["text"] == "Old note edited", "comment undo changed its source"
-        self.keys("i unsaved\x03")
-        assert comments()[1]["text"] == "Old note edited", "cancel changed the saved comment"
-        self.command("goto 2")
-        self.keys("kk")
-        self.command("review-delete")
-        assert len(comments()) == 1, comments()
-        self.keys("ggk")
-        self.command("review-delete")
-        assert not sidecar.exists(), "removing the final comment retained the sidecar"
-        self.keys("zr")
-        assert self.source.read_text() == self.current, "comments changed the source file"
 
 
 def graphics_smoke(editor, compressed):
@@ -636,9 +495,6 @@ def main():
                     assert editor.screen.native_cursor, "insert cursor was hidden"
                     editor.keys("\x1b")
                     assert not editor.screen.frames, "insert mode emitted unsupported graphics"
-                editor.check_comments()
-                if graphics:
-                    editor.check_review()
                 editor.close()
                 print(f"{name}: passed", flush=True)
             except BaseException:

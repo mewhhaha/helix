@@ -387,8 +387,7 @@ pub fn visual_offset_from_anchor(
     };
     let mut formatter =
         DocumentFormatter::new_at_prev_checkpoint(text, text_fmt, annotations, start);
-    // At BOF the viewport includes virtual rows preceding the first character.
-    let mut anchor_line = (anchor == 0 && annotations.leading_virtual_lines() != 0).then_some(0);
+    let mut anchor_line = None;
     let mut found_pos = None;
     let mut last_pos = Position::default();
 
@@ -562,12 +561,7 @@ pub fn char_idx_at_visual_offset(
     loop {
         let (visual_pos_in_block, block_char_offset) =
             visual_offset_from_block(text, anchor, pos, text_fmt, annotations);
-        row_offset += visual_pos_in_block.row as isize
-            - if anchor == 0 && pos == 0 {
-                annotations.leading_virtual_lines() as isize
-            } else {
-                0
-            };
+        row_offset += visual_pos_in_block.row as isize;
         anchor = block_char_offset;
         if row_offset >= 0 {
             break;
@@ -613,9 +607,6 @@ pub fn char_idx_at_visual_block_offset(
     text_fmt: &TextFormat,
     annotations: &TextAnnotations,
 ) -> (usize, usize) {
-    if anchor == 0 && row < annotations.leading_virtual_lines() {
-        return (0, row);
-    }
     let mut formatter = DocumentFormatter::new_at_visual_checkpoint(
         text,
         text_fmt,

@@ -55,12 +55,6 @@ use crate::{
 const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DIAGNOSTIC_MESSAGES: usize = 128;
 
-mod review;
-pub mod review_comments;
-
-use review::ReviewBase;
-pub use review::{ReviewKey, DIFF_MODE_READ_ONLY};
-
 #[derive(Default)]
 struct DiagnosticMessageDimensionsCache {
     entries: HashMap<Box<str>, DiagnosticMessageDimensions>,
@@ -676,13 +670,6 @@ pub struct Document {
     pub(crate) language_servers: HashMap<LanguageServerName, Arc<Client>>,
 
     diff_handle: Option<DiffHandle>,
-    diff_mode_views: HashSet<ViewId>,
-    review_diff: Option<ReviewBase>,
-    pub(crate) local_review_revision: Option<helix_vcs::ReviewRevision>,
-    review_comments: review_comments::ReviewComments,
-    pub(crate) review_comment_target: Option<review_comments::ReviewCommentTarget>,
-    review_diff_generation: u64,
-    pub(crate) review_diff_controller: TaskController,
     version_control_head: Option<Arc<ArcSwap<Box<str>>>>,
     pub(crate) vcs_controller: TaskController,
 
@@ -1334,13 +1321,6 @@ impl Document {
             modified_since_accessed: false,
             language_servers: HashMap::new(),
             diff_handle: None,
-            diff_mode_views: HashSet::new(),
-            review_comments: review_comments::ReviewComments::default(),
-            review_comment_target: None,
-            review_diff: None,
-            local_review_revision: None,
-            review_diff_generation: 0,
-            review_diff_controller: TaskController::new(),
             config,
             version_control_head: None,
             vcs_controller: TaskController::new(),
@@ -1441,9 +1421,6 @@ impl Document {
         &self,
         editor: &Editor,
     ) -> Option<BoxFuture<'static, Result<Transaction, FormatterError>>> {
-        if self.is_diff_mode_read_only() {
-            return None;
-        }
         if let Some((fmt_cmd, fmt_args)) = self
             .language_config()
             .and_then(|c| c.formatter.as_ref())
@@ -1589,9 +1566,6 @@ impl Document {
         impl Future<Output = Result<DocumentSavedEvent, anyhow::Error>> + 'static + Send,
         anyhow::Error,
     > {
-        if self.is_diff_mode_read_only() {
-            bail!(DIFF_MODE_READ_ONLY);
-        }
         log::debug!(
             "submitting save of doc '{:?}'",
             self.path().map(|path| path.to_string_lossy())
@@ -1900,11 +1874,7 @@ impl Document {
     /// Reload text synchronously for commands that immediately consume it;
     /// the editor schedules VCS metadata separately in its bounded worker.
     pub fn reload_text(&mut self, view: &mut View) -> Result<(), Error> {
-        if self.is_diff_mode_read_only() {
-            bail!(DIFF_MODE_READ_ONLY);
-        }
         self.vcs_controller.cancel();
-        self.review_diff_controller.cancel();
         let encoding = self.encoding;
         let path = match self.path() {
             None => return Ok(()),
@@ -1925,7 +1895,6 @@ impl Document {
         // of the encoding.
         let transaction = helix_core::diff::compare_ropes(self.text(), &rope);
         self.apply(&transaction, view.id);
-        self.refresh_review_anchors_after_reload(!transaction.changes().is_empty());
         self.append_changes_to_history(view);
         self.reset_modified();
         self.pickup_last_saved_time();
@@ -1936,9 +1905,6 @@ impl Document {
 
     /// Sets the [`Document`]'s encoding with the encoding correspondent to `label`.
     pub fn set_encoding(&mut self, label: &str) -> Result<(), Error> {
-        if self.is_diff_mode_read_only() {
-            bail!(DIFF_MODE_READ_ONLY);
-        }
         let encoding =
             Encoding::for_label(label.as_bytes()).ok_or_else(|| anyhow!("unknown encoding"))?;
 
@@ -1971,9 +1937,6 @@ impl Document {
             self.color_swatches = None;
             self.vcs_controller.cancel();
             self.diff_handle = None;
-            self.clear_review_diff_base();
-            self.local_review_revision = None;
-            self.review_comments = review_comments::ReviewComments::default();
             self.version_control_head = None;
         }
 
@@ -2088,7 +2051,6 @@ impl Document {
 
     /// Remove a view's selection and inlay hints from this document.
     pub fn remove_view(&mut self, view_id: ViewId) {
-        self.diff_mode_views.remove(&view_id);
         self.selections.remove(&view_id);
         self.view_data.remove(&view_id);
         self.inlay_hints.remove(&view_id);
@@ -2148,7 +2110,6 @@ impl Document {
         );
         self.modified_since_accessed = true;
         self.version += 1;
-        self.map_review_comments(changes);
 
         for selection in self.selections.values_mut() {
             *selection = selection
@@ -2198,9 +2159,6 @@ impl Document {
         // start computing the diff in parallel
         if let Some(diff_handle) = &self.diff_handle {
             diff_handle.update_document(self.text.clone(), false);
-        }
-        if let Some(review) = &self.review_diff {
-            review.handle.update_document(self.text.clone(), false);
         }
 
         // Edits strictly after every diagnostic cannot change positions, lines or
@@ -2343,9 +2301,6 @@ impl Document {
         view_id: ViewId,
         emit_lsp_notification: bool,
     ) -> bool {
-        if self.is_diff_mode_read_only() && !transaction.changes().is_empty() {
-            return false;
-        }
         // store the state just before any changes are made. This allows us to undo to the
         // state just before a transaction was applied.
         if self.changes.is_empty() && !transaction.changes().is_empty() {
@@ -2378,9 +2333,6 @@ impl Document {
     }
 
     fn undo_redo_impl(&mut self, view: &mut View, undo: bool) -> bool {
-        if self.is_diff_mode_read_only() {
-            return false;
-        }
         if undo {
             self.append_changes_to_history(view);
         } else if !self.changes.is_empty() {
@@ -2396,7 +2348,6 @@ impl Document {
         self.history.set(history);
 
         if success {
-            self.restore_original_review_ranges();
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
             // Sync with changes with the jumplist selections.
@@ -2447,9 +2398,6 @@ impl Document {
     }
 
     pub fn restore(&mut self, view: &mut View, savepoint: &SavePoint, emit_lsp_notification: bool) {
-        if self.is_diff_mode_read_only() && !savepoint.revert.lock().changes().is_empty() {
-            return;
-        }
         assert_eq!(
             savepoint.view, view.id,
             "Savepoint must not be used with a different view!"
@@ -2470,9 +2418,6 @@ impl Document {
     }
 
     fn earlier_later_impl(&mut self, view: &mut View, uk: UndoKind, earlier: bool) -> bool {
-        if self.is_diff_mode_read_only() {
-            return false;
-        }
         if earlier {
             self.append_changes_to_history(view);
         } else if !self.changes.is_empty() {
@@ -2490,7 +2435,6 @@ impl Document {
             }
         }
         if success {
-            self.restore_original_review_ranges();
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
             // Sync with changes with the jumplist selections.
@@ -3501,78 +3445,6 @@ mod test {
         );
         doc.set_path(Some(path));
         doc
-    }
-
-    #[tokio::test]
-    async fn diff_mode_preserves_text_history_and_pending_edits_until_the_last_view_is_disabled() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.txt");
-        std::fs::write(&path, "first\n").unwrap();
-        let mut doc = document_for_save(&path);
-        let mut view = View::new(doc.id(), Config::default().gutters);
-        doc.ensure_view_init(view.id);
-        let edited = Transaction::change(doc.text(), [(0, 5, Some("edited".into()))].into_iter());
-        assert!(doc.apply(&edited, view.id));
-        doc.append_changes_to_history(&mut view);
-        let savepoint = doc.savepoint(&view);
-        let pending = Transaction::change(doc.text(), [(0, 6, Some("second".into()))].into_iter());
-        assert!(doc.apply(&pending, view.id));
-        let original = doc.text().clone();
-        let version = doc.version();
-        let changes = doc.changes().clone();
-        view.set_diff_mode(&mut doc, true);
-
-        let denied = Transaction::change(doc.text(), [(0, 6, Some("denied".into()))].into_iter());
-        assert!(!doc.apply(&denied, view.id));
-        assert!(!doc.apply_temporary(&denied, view.id));
-        assert!(!doc.undo(&mut view));
-        assert!(!doc.redo(&mut view));
-        assert!(!doc.earlier(&mut view, UndoKind::Steps(1)));
-        assert!(!doc.later(&mut view, UndoKind::Steps(1)));
-        doc.restore(&mut view, &savepoint, true);
-        for force in [false, true] {
-            assert_eq!(
-                doc.save::<PathBuf>(None, force).err().unwrap().to_string(),
-                DIFF_MODE_READ_ONLY
-            );
-        }
-        assert!(doc.reload_text(&mut view).is_err());
-        assert!(doc.set_encoding("windows-1252").is_err());
-        assert!(std::ptr::eq(doc.encoding(), encoding::UTF_8));
-        assert!(doc.text().is_instance(&original));
-        assert_eq!(doc.version(), version);
-        assert_eq!(doc.changes().changes(), changes.changes());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
-
-        let select = Transaction::new(doc.text()).with_selection(Selection::point(3));
-        assert!(doc.apply(&select, view.id));
-        assert_eq!(
-            doc.selection(view.id)
-                .primary()
-                .cursor(doc.text().slice(..)),
-            3
-        );
-
-        let mut ids = slotmap::SlotMap::<ViewId, ()>::with_key();
-        let mut second = View::new(doc.id(), Config::default().gutters);
-        second.id = ids.insert(());
-        doc.ensure_view_init(second.id);
-        second.set_diff_mode(&mut doc, true);
-        view.set_diff_mode(&mut doc, false);
-        assert!(doc.is_diff_mode_read_only());
-        assert!(!doc.apply(&denied, view.id));
-        doc.remove_view(second.id);
-        assert!(!doc.is_diff_mode_read_only());
-        assert!(doc.undo(&mut view));
-        assert_eq!(doc.text().to_string(), "edited\n");
-        assert!(doc.undo(&mut view));
-        assert_eq!(doc.text().to_string(), "first\n");
-        assert!(doc.redo(&mut view));
-        assert_eq!(doc.text().to_string(), "edited\n");
-        assert!(doc.redo(&mut view));
-        assert_eq!(doc.text().to_string(), "second\n");
-        doc.restore(&mut view, &savepoint, true);
-        assert_eq!(doc.text().to_string(), "edited\n");
     }
 
     #[test]

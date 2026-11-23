@@ -572,14 +572,7 @@ impl<'t> DocumentFormatter<'t> {
             rendered_indent: None,
             text_fmt,
             annotations,
-            visual_pos: Position::new(
-                if block_char_idx == 0 {
-                    annotations.leading_virtual_lines()
-                } else {
-                    0
-                },
-                0,
-            ),
+            visual_pos: Position::default(),
             graphemes: text.graphemes_at(text.char_to_byte(block_char_idx)),
             char_pos: block_char_idx,
             exhausted: false,

@@ -70,7 +70,6 @@ pub fn get_review_base(
         .peel_to_commit()?;
     Ok(RevisionDiffBase {
         bytes: get_diff_base_from_repo(&repo, &base, &file, Some(cancel), true)?,
-        commit: base.id.to_string(),
         revision: crate::ReviewRevision {
             target_commit: target.id.to_string(),
             base_commit: base.id.to_string(),
@@ -200,14 +199,6 @@ pub fn prepare_vcs(
     Ok(PreparedVcs {
         diff_base,
         head: Some(head_name),
-        review_revision: Some(crate::ReviewRevision {
-            target_commit: head.id.to_string(),
-            base_commit: head.id.to_string(),
-            head_commit: head.id.to_string(),
-            branch: repo
-                .head_ref()?
-                .map(|reference| reference.name().shorten().to_string()),
-        }),
     })
 }
 

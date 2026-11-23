@@ -27,7 +27,6 @@ pub use status::FileChange;
 pub struct PreparedVcs {
     pub diff_base: Option<Vec<u8>>,
     pub head: Option<Arc<ArcSwap<Box<str>>>>,
-    pub review_revision: Option<ReviewRevision>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,7 +39,6 @@ pub struct ReviewRevision {
 
 pub struct RevisionDiffBase {
     pub bytes: Vec<u8>,
-    pub commit: String,
     pub revision: ReviewRevision,
 }
 
@@ -53,8 +51,7 @@ pub struct DiffProviderRegistry {
 }
 
 impl DiffProviderRegistry {
-    /// Non-interactive review tools share Git resolution and trust rules with
-    /// the editor. These synchronous calls belong on a worker or CLI thread.
+    /// Resolve the baseline and Git metadata for a local CLI review.
     pub fn review_base(
         &self,
         file: &Path,
@@ -82,48 +79,6 @@ impl DiffProviderRegistry {
         }
         let _ = (file, commit, trust_full, cancel);
         bail!("Git support is unavailable")
-    }
-
-    /// Resolve a pull-request baseline and decode it on the bounded Git worker.
-    pub async fn prepare_review_with<T: Send + 'static>(
-        &self,
-        file: PathBuf,
-        reference: String,
-        trust: impl FnOnce() -> bool + Send + 'static,
-        cancel: helix_event::TaskHandle,
-        finish: impl FnOnce(RevisionDiffBase, &helix_event::TaskHandle, bool) -> T + Send + 'static,
-    ) -> Result<Option<T>> {
-        let Some(permit) =
-            helix_event::cancelable_future(self.workers.clone().acquire_owned(), &cancel)
-                .await
-                .transpose()?
-        else {
-            return Ok(None);
-        };
-        let provider = self
-            .providers
-            .first()
-            .copied()
-            .unwrap_or(DiffProvider::None);
-        let worker_cancel = cancel.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if worker_cancel.is_canceled() {
-                return Ok(None);
-            }
-            let trust_full = trust();
-            let prepared =
-                provider.get_review_base(&file, &reference, trust_full, &worker_cancel)?;
-            if worker_cancel.is_canceled() {
-                return Ok(None);
-            }
-            Ok(Some(finish(prepared, &worker_cancel, trust_full)))
-        })
-        .await;
-        if cancel.is_canceled() {
-            return Ok(None);
-        }
-        result.map_err(|err| anyhow!("Git review worker failed: {err}"))?
     }
 
     /// Prepare both gutter inputs together without blocking the editor. The
@@ -502,41 +457,6 @@ mod preparation_tests {
         );
         releases[1].send(()).unwrap();
         assert!(third.await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn queued_review_cancellation_skips_git_and_preserves_worker_slots() {
-        let registry = DiffProviderRegistry::default();
-        let busy = registry
-            .workers
-            .clone()
-            .acquire_many_owned(2)
-            .await
-            .unwrap();
-        let worker = registry.clone();
-        let mut controller = helix_event::TaskController::new();
-        let cancel = controller.restart();
-        let task = tokio::spawn(async move {
-            worker
-                .prepare_review_with::<()>(
-                    PathBuf::from("missing/file.txt"),
-                    "main".into(),
-                    || panic!("canceled review queried trust"),
-                    cancel,
-                    |_, _, _| panic!("canceled review started decoding"),
-                )
-                .await
-        });
-        tokio::task::yield_now().await;
-        controller.cancel();
-        assert!(tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .is_none());
-        drop(busy);
-        assert_eq!(registry.workers.available_permits(), 2);
     }
 
     #[tokio::test]

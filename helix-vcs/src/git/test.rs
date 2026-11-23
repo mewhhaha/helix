@@ -111,14 +111,16 @@ fn review_base_uses_merge_base_for_diverged_branches_and_supports_git_revisions(
     assert_eq!(
         git::get_review_base(&file, "origin/main", true, &cancel)
             .unwrap()
-            .commit,
-        base.commit
+            .revision
+            .base_commit,
+        base.revision.base_commit
     );
     assert_eq!(
         git::get_review_base(&file, "fork-point", true, &cancel)
             .unwrap()
-            .commit,
-        base.commit
+            .revision
+            .base_commit,
+        base.revision.base_commit
     );
     for reference in ["HEAD", "HEAD~1"] {
         assert_eq!(

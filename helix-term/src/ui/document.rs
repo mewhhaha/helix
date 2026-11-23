@@ -73,12 +73,7 @@ pub fn render_text(
 ) {
     let row_off = visual_offset_from_block(text, anchor, anchor, text_fmt, text_annotations)
         .0
-        .row
-        - if anchor == 0 {
-            text_annotations.leading_virtual_lines()
-        } else {
-            0
-        };
+        .row;
 
     let mut formatter = DocumentFormatter::new_at_visual_checkpoint(
         text,
@@ -113,10 +108,6 @@ pub fn render_text(
     let mut last_line_indent_level = resumed_indent.unwrap_or(0);
     let mut reached_view_top = false;
     let mut tail_checked_line = usize::MAX;
-
-    if anchor == 0 {
-        decorations.render_leading_lines(renderer);
-    }
 
     loop {
         let Some(mut grapheme) = formatter.next() else {
@@ -155,7 +146,6 @@ pub fn render_text(
                 doc_line: grapheme.line_idx,
                 visual_line: grapheme.visual_pos.row,
             };
-            renderer.line_style = Style::default();
             decorations.decorate_line(renderer, last_line_pos);
         }
 
@@ -179,12 +169,8 @@ pub fn render_text(
             GraphemeStyle {
                 syntax_style: style,
                 overlay_style: Style::default(),
-                reference_style: inherit_background.then(|| {
-                    syntax_highlighter
-                        .style
-                        .patch(renderer.line_style)
-                        .patch(overlay_highlighter.style)
-                }),
+                reference_style: inherit_background
+                    .then(|| syntax_highlighter.style.patch(overlay_highlighter.style)),
             }
         } else {
             GraphemeStyle {
@@ -233,7 +219,7 @@ pub fn render_text(
 
 #[derive(Debug)]
 pub struct TextRenderer<'a> {
-    pub(super) surface: &'a mut Surface,
+    surface: &'a mut Surface,
     pub text_style: Style,
     pub whitespace_style: Style,
     pub indent_guide_char: String,
@@ -249,7 +235,6 @@ pub struct TextRenderer<'a> {
     pub draw_indent_guides: bool,
     pub viewport: Rect,
     pub offset: Position,
-    pub line_style: Style,
 }
 
 pub struct GraphemeStyle {
@@ -330,7 +315,6 @@ impl<'a> TextRenderer<'a> {
             draw_indent_guides: editor_config.indent_guides.render,
             viewport,
             offset,
-            line_style: Style::default(),
         }
     }
     /// Draws a single `grapheme` at the current render position with a specified `style`.
@@ -389,13 +373,11 @@ impl<'a> TextRenderer<'a> {
         if is_whitespace {
             style = style.patch(self.whitespace_style);
         }
-        style = style
-            .patch(self.line_style)
-            .patch(grapheme_style.overlay_style);
+        style = style.patch(grapheme_style.overlay_style);
 
         if let Some(reference_style) = grapheme_style.reference_style {
             // Line decorations (e.g. cursorline) may already have styled the
-            // surface. Resolve that background with syntax, diff and selection
+            // surface. Resolve that background with syntax and selection
             // styles, while keeping the swatch's own foreground color.
             let x = position.col.saturating_sub(self.offset.col);
             if x < self.viewport.width as usize {
@@ -497,12 +479,8 @@ impl<'a> TextRenderer<'a> {
             let x = (self.viewport.x as usize + (i * self.indent_width as usize) - self.offset.col)
                 as u16;
             debug_assert!(self.surface.in_bounds(x, y));
-            self.surface.set_string(
-                x,
-                y,
-                &self.indent_guide_char,
-                self.indent_guide_style.patch(self.line_style),
-            );
+            self.surface
+                .set_string(x, y, &self.indent_guide_char, self.indent_guide_style);
         }
     }
 
@@ -560,7 +538,7 @@ pub(super) struct SyntaxHighlighter<'h, 'r, 't> {
 }
 
 impl<'h, 'r, 't> SyntaxHighlighter<'h, 'r, 't> {
-    pub(super) fn new(
+    fn new(
         inner: Option<DisplayHighlighter<'h>>,
         text: RopeSlice<'r>,
         theme: &'t Theme,
@@ -607,13 +585,6 @@ impl<'h, 'r, 't> SyntaxHighlighter<'h, 'r, 't> {
                 acc.patch(self.theme.highlight(highlight))
             });
         self.update_pos();
-    }
-
-    pub(super) fn style_at(&mut self, char_idx: usize) -> Style {
-        if char_idx >= self.pos {
-            self.seek_to(char_idx);
-        }
-        self.style
     }
 }
 
@@ -703,7 +674,7 @@ mod test {
     }
 
     #[test]
-    fn color_swatches_and_padding_follow_diff_selection_and_cursorline_backgrounds() {
+    fn color_swatches_and_padding_follow_selection_and_cursorline_backgrounds() {
         use helix_view::graphics::{Color, Modifier};
         let doc = document(Rope::from_str("color: #f00;\n"));
         let swatches = [InlineAnnotation::new(7, "■").with_inherited_background()];
@@ -718,12 +689,11 @@ mod test {
              \"ui.selection\" = { fg = \"#ffffff\", bg = \"#223344\" }\n\
              \"ui.selection.primary\" = { fg = \"#563412\", bg = \"#010203\", modifiers = [\"reversed\", \"dim\"] }",
         ).unwrap();
-        for (diff, selection, explicit_text_bg) in [
-            (false, None, false),
-            (false, None, true),
-            (true, None, true),
-            (true, Some("ui.selection"), true),
-            (true, Some("ui.selection.primary"), true),
+        for (selection, explicit_text_bg) in [
+            (None, false),
+            (None, true),
+            (Some("ui.selection"), true),
+            (Some("ui.selection.primary"), true),
         ] {
             let viewport = Rect::new(0, 0, 40, 2);
             let mut surface = Surface::empty(viewport);
@@ -741,12 +711,6 @@ mod test {
                     Style::default().bg(Color::Rgb(40, 40, 40)),
                 );
             });
-            if diff {
-                decorations.add_decoration(|renderer: &mut TextRenderer, pos: LinePos| {
-                    renderer.line_style = Style::default().bg(Color::Rgb(28, 57, 37));
-                    renderer.set_row_style(0, pos.visual_line, 40, renderer.line_style);
-                });
-            }
             let overlays = selection
                 .into_iter()
                 .map(|scope| {
@@ -773,10 +737,7 @@ mod test {
             };
             for x in [7, 8] {
                 let swatch = surface.get(x, 0).unwrap();
-                assert_eq!(
-                    swatch.bg, background,
-                    "diff={diff}, selection={selection:?}, x={x}"
-                );
+                assert_eq!(swatch.bg, background, "selection={selection:?}, x={x}");
                 assert!(!swatch
                     .modifier
                     .intersects(Modifier::DIM | Modifier::REVERSED));

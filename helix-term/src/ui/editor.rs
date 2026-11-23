@@ -106,9 +106,7 @@ impl EditorView {
 
         let view_offset = doc.view_offset(view.id);
 
-        let diff_display = view.diff_mode.display(doc);
-        let text_annotations =
-            view.text_annotations_with_diff(doc, Some(theme), diff_display.clone());
+        let text_annotations = view.text_annotations(doc, Some(theme));
         let key = render_cache::RenderKey::new(
             self,
             editor,
@@ -140,13 +138,11 @@ impl EditorView {
         }
         let mut decorations = DecorationManager::default();
 
-        let comment_cursor = view.diff_mode.comment_cursor(doc, view.id).cloned();
-        let diff_cursor = view.diff_mode.cursor(doc, view.id).is_some() || comment_cursor.is_some();
-        if is_focused && config.cursorline && !diff_cursor {
+        if is_focused && config.cursorline {
             decorations.add_decoration(Self::cursorline(doc, view, theme));
         }
 
-        if is_focused && config.cursorcolumn && !diff_cursor {
+        if is_focused && config.cursorcolumn {
             Self::highlight_cursorcolumn(doc, view, surface, theme, inner, &text_annotations);
         }
 
@@ -166,45 +162,7 @@ impl EditorView {
 
         let syntax_highlighter =
             Self::doc_syntax_highlighter(doc, view_offset.anchor, inner.height, &loader);
-        let mut comment_reference = None;
-        if let Some(display) = diff_display {
-            comment_reference = comment_cursor
-                .as_ref()
-                .and_then(|cursor| display.comment_block(cursor.id))
-                .and_then(|block| match &block.content {
-                    helix_view::annotations::review_comments::ReviewBlockContent::Comment {
-                        side: helix_view::document::review_comments::CommentSide::Current,
-                        range,
-                        ..
-                    } => Some(range.clone()),
-                    _ => None,
-                });
-            let base_syntax = view.diff_mode.base_syntax(doc, &display, &loader);
-            decorations.add_decoration(text_decorations::diff::DiffDecoration::new(
-                display,
-                theme,
-                view.gutter_offset(doc),
-                doc.tab_width() as u16,
-                text_decorations::diff::ReviewCursors {
-                    deleted: view.diff_mode.cursor(doc, view.id).cloned(),
-                    comment: comment_cursor,
-                    mode: editor.mode(),
-                },
-                base_syntax,
-                &loader,
-            ));
-        }
         let mut overlays = Vec::new();
-        if is_focused {
-            if let Some(range) = comment_reference {
-                if let Some(highlight) = theme
-                    .find_highlight_exact("ui.review.reference")
-                    .or_else(|| theme.find_highlight("ui.selection.primary"))
-                {
-                    overlays.push(OverlayHighlights::single(highlight, range));
-                }
-            }
-        }
 
         overlays.push(Self::overlay_syntax_highlights(
             doc,
@@ -254,16 +212,14 @@ impl EditorView {
             if let Some(tabstops) = Self::tabstop_highlights(doc, theme) {
                 overlays.push(tabstops);
             }
-            if !diff_cursor {
-                overlays.push(Self::doc_selection_highlights(
-                    editor.mode(),
-                    doc,
-                    view,
-                    theme,
-                    &config.cursor_shape,
-                    self.terminal_focused && !self.graphics_cursor,
-                ));
-            }
+            overlays.push(Self::doc_selection_highlights(
+                editor.mode(),
+                doc,
+                view,
+                theme,
+                &config.cursor_shape,
+                self.terminal_focused && !self.graphics_cursor,
+            ));
             if let Some(overlay) = Self::highlight_focused_view_elements(view, doc, theme) {
                 overlays.push(overlay);
             }
@@ -288,7 +244,7 @@ impl EditorView {
             .selection(view.id)
             .primary()
             .cursor(doc.text().slice(..));
-        if is_focused && !diff_cursor {
+        if is_focused {
             decorations.add_decoration(text_decorations::Cursor {
                 cache: &editor.cursor_cache,
                 primary_cursor,
@@ -318,26 +274,6 @@ impl EditorView {
             theme,
             decorations,
         );
-        if is_focused && diff_cursor {
-            let position = view.diff_cursor_screen_coords(doc);
-            editor.cursor_cache.set(position);
-            if self.terminal_focused && !self.graphics_cursor {
-                if let Some(pos) = position {
-                    let style = theme.get(match editor.mode {
-                        Mode::Insert => "ui.cursor.primary.insert",
-                        Mode::Select => "ui.cursor.primary.select",
-                        _ => "ui.cursor.primary.normal",
-                    });
-                    let x = inner.x + pos.col as u16;
-                    let y = inner.y + pos.row as u16;
-                    let width = surface[(x, y)]
-                        .width()
-                        .max(1)
-                        .min((inner.right() - x) as usize) as u16;
-                    surface.set_style(Rect::new(x, y, width, 1), style);
-                }
-            }
-        }
 
         // if we're not at the edge of the screen, draw a right border
         if viewport.right() != view.area.right() {
@@ -780,7 +716,7 @@ impl EditorView {
             .unwrap_or_else(|| editor.theme.get("ui.statusline.inactive"));
 
         let mut x = viewport.x;
-        let current_doc = view!(editor).review_view().doc;
+        let current_doc = view!(editor).doc;
 
         for doc in editor.documents() {
             let fname = doc
@@ -822,7 +758,7 @@ impl EditorView {
     ) {
         let cursors: Rc<[_]> = Self::visible_cursor_lines(doc, view).into();
 
-        let mut offset = u16::from(view.diff_mode.enabled());
+        let mut offset = 0;
 
         let gutter_style = theme.get("ui.gutter");
         let gutter_selected_style = theme.get("ui.gutter.selected");
@@ -830,9 +766,6 @@ impl EditorView {
         let gutter_selected_style_virtual = theme.get("ui.gutter.selected.virtual");
 
         for gutter_type in view.gutters() {
-            if view.diff_mode.enabled() && *gutter_type == helix_view::editor::GutterType::Diff {
-                continue;
-            }
             let mut gutter = gutter_type.style(editor, doc, view, theme, is_focused);
             let width = gutter_type.width(view, doc);
             // avoid lots of small allocations by reusing a text buffer for each line
@@ -854,20 +787,9 @@ impl EditorView {
                 if let Some(style) =
                     gutter(pos.doc_line, selected, pos.first_visual_line, &mut text)
                 {
-                    renderer.set_stringn(
-                        x,
-                        y,
-                        &text,
-                        width,
-                        gutter_style.patch(style).patch(renderer.line_style),
-                    );
+                    renderer.set_stringn(x, y, &text, width, gutter_style.patch(style));
                 } else {
-                    renderer.set_row_style(
-                        x,
-                        y,
-                        width as u16,
-                        gutter_style.patch(renderer.line_style),
-                    );
+                    renderer.set_row_style(x, y, width as u16, gutter_style);
                 }
                 text.clear();
             };
@@ -1052,13 +974,7 @@ impl EditorView {
                 if current_mode == Mode::Insert {
                     // how we entered insert mode is important, and we should track that so
                     // we can repeat the side effect.
-                    self.last_insert.0 = if command.name() == "toggle_comments"
-                        && doc!(cxt.editor).review_comment_target().is_some()
-                    {
-                        commands::MappableCommand::insert_mode
-                    } else {
-                        command.clone()
-                    };
+                    self.last_insert.0 = command.clone();
                     self.last_insert.1.clear();
                 }
             }
@@ -1082,10 +998,6 @@ impl EditorView {
     }
 
     fn insert_mode(&mut self, cx: &mut commands::Context, event: KeyEvent) {
-        if commands::review_is_read_only(cx.editor) {
-            cx.editor.enter_normal_mode();
-            return;
-        }
         if let Some(keyresult) = self.handle_keymap_event(Mode::Insert, cx, event) {
             match keyresult {
                 KeymapResult::NotFound => {
@@ -1132,9 +1044,6 @@ impl EditorView {
             }
             // special handling for repeat operator
             (key!('.'), _) if self.keymaps.pending().is_empty() => {
-                if commands::review_is_read_only(cxt.editor) {
-                    return;
-                }
                 for _ in 0..cxt.editor.count.map_or(1, NonZeroUsize::into) {
                     // first execute whatever put us into insert mode
                     self.last_insert.0.execute(cxt);
@@ -1312,15 +1221,9 @@ impl EditorView {
         event: &MouseEvent,
         cxt: &mut commands::Context,
     ) -> EventResult {
-        if event.kind == MouseEventKind::Moved {
-            return EventResult::Ignored(None);
+        if event.kind != MouseEventKind::Moved {
+            self.handle_non_key_input(cxt)
         }
-        if let Err(error) = cxt.editor.leave_review_comment(cxt.editor.tree.focus) {
-            cxt.editor
-                .set_error(format!("Cannot save review comment: {error:#}"));
-            return EventResult::Consumed(None);
-        }
-        self.handle_non_key_input(cxt);
 
         let config = cxt.editor.config();
         let MouseEvent {
@@ -1354,61 +1257,8 @@ impl EditorView {
             MouseEventKind::Down(MouseButton::Left) => {
                 let editor = &mut cxt.editor;
 
-                let comment = editor.tree.views().find_map(|(view, _)| {
-                    view.comment_position_at_screen_coords(
-                        &editor.documents[&view.doc],
-                        row,
-                        column,
-                    )
-                    .map(|(id, pos)| (view.id, id, pos))
-                });
-                if let Some((view_id, id, pos)) = comment {
-                    editor.focus(view_id);
-                    let (view, doc) = current!(editor);
-                    view.diff_mode
-                        .set_comment_cursor(doc, view.id, id, Range::point(pos));
-                    editor.ensure_cursor_in_view(view_id);
-                    return EventResult::Consumed(None);
-                }
-
-                let deletion = editor.tree.views().find_map(|(view, _)| {
-                    view.diff_position_at_screen_coords(&editor.documents[&view.doc], row, column)
-                        .map(|(range, old_row, old_column)| (view.id, range, old_row, old_column))
-                });
-                if let Some((view_id, range, old_row, old_column)) = deletion {
-                    editor.focus(view_id);
-                    let (view, doc) = current!(editor);
-                    if let Some(display) = view.diff_mode.display(doc) {
-                        if let Some(deletion) = display.deletions.iter().find(|d| d.before == range)
-                        {
-                            let previous = view
-                                .diff_mode
-                                .cursor(doc, view.id)
-                                .filter(|cursor| cursor.before == range)
-                                .map(|cursor| cursor.range);
-                            doc.set_selection(view.id, Selection::point(deletion.anchor));
-                            view.diff_mode
-                                .set_cursor(doc, view.id, range, old_row, old_column);
-                            if editor.mode == Mode::Select {
-                                if let Some(previous) = previous {
-                                    view.diff_mode.select(doc, view.id, |text, current| {
-                                        previous.put_cursor(text, current.cursor(text), true)
-                                    });
-                                }
-                            }
-                            editor.mouse_down_range = view
-                                .diff_mode
-                                .cursor(doc, view.id)
-                                .map(|cursor| cursor.range);
-                            editor.ensure_cursor_in_view(view_id);
-                        }
-                    }
-                    return EventResult::Consumed(None);
-                }
-
                 if let Some((pos, view_id)) = pos_and_view(editor, row, column, true) {
                     editor.focus(view_id);
-                    view_mut!(editor).diff_mode.clear_cursor();
 
                     let prev_view_id = view!(editor).id;
                     let doc = doc_mut!(editor, &view!(editor, view_id).doc);
@@ -1462,47 +1312,6 @@ impl EditorView {
             MouseEventKind::Drag(MouseButton::Left) => {
                 let (view, doc) = current!(cxt.editor);
 
-                if let Some(cursor) = view.diff_mode.comment_cursor(doc, view.id).cloned() {
-                    if let Some((id, pos)) =
-                        view.comment_position_at_screen_coords(doc, row, column)
-                    {
-                        if id == cursor.id {
-                            view.diff_mode.select_comment(doc, view.id, |text, range| {
-                                range.put_cursor(text, pos, true)
-                            });
-                        }
-                    }
-                    return EventResult::Consumed(None);
-                }
-
-                if let Some(cursor) = view.diff_mode.cursor(doc, view.id).cloned() {
-                    if let Some((before, old_row, old_column)) =
-                        view.diff_position_at_screen_coords(doc, row, column)
-                    {
-                        if before == cursor.before {
-                            let format = helix_core::doc_formatter::TextFormat {
-                                tab_width: doc.tab_width() as u16,
-                                ..Default::default()
-                            };
-                            view.diff_mode.select(doc, view.id, |text, range| {
-                                let pos = helix_core::char_idx_at_visual_offset(
-                                    text,
-                                    text.line_to_char(old_row),
-                                    0,
-                                    old_column,
-                                    &format,
-                                    &helix_core::text_annotations::TextAnnotations::default(),
-                                )
-                                .0;
-                                range.put_cursor(text, pos, true)
-                            });
-                            let id = view.id;
-                            cxt.editor.ensure_cursor_in_view(id);
-                        }
-                    }
-                    return EventResult::Consumed(None);
-                }
-
                 let pos = match view.pos_at_screen_coords(doc, row, column, true) {
                     Some(pos) => pos,
                     None => return EventResult::Ignored(None),
@@ -1532,7 +1341,7 @@ impl EditorView {
                 }
 
                 let offset = config.scroll_lines.unsigned_abs();
-                commands::scroll(cxt, offset, direction, commands::ScrollCursor::Preserve);
+                commands::scroll(cxt, offset, direction, false);
 
                 cxt.editor.tree.focus = current_view;
                 cxt.editor.ensure_cursor_in_view(current_view);
@@ -1547,12 +1356,8 @@ impl EditorView {
 
                 let (view, doc) = current!(cxt.editor);
 
-                let review = view.diff_mode.cursor(doc, view.id);
-                let selected =
-                    review.map_or(doc.selection(view.id).primary(), |cursor| cursor.range);
                 let should_yank = match cxt.editor.mouse_down_range.take() {
-                    Some(down_range) => selected != down_range,
-                    None if review.is_some() => !selected.is_empty(),
+                    Some(down_range) => doc.selection(view.id).primary() != down_range,
                     None => {
                         // This should not happen under normal cases. We fall back to the original
                         // behavior of yanking on non-single-char selections.
@@ -1664,21 +1469,6 @@ impl Component for EditorView {
         event: &Event,
         context: &mut crate::compositor::Context,
     ) -> EventResult {
-        if matches!(event, Event::Key(_) | Event::Paste(_)) {
-            let (view, doc) = current_ref!(context.editor);
-            let id = view
-                .diff_mode
-                .comment_cursor(doc, view.id)
-                .map(|cursor| cursor.id);
-            if let Some(id) = id {
-                if let Err(error) = context.editor.enter_review_comment(id, None) {
-                    context
-                        .editor
-                        .set_error(format!("Cannot edit review comment: {error:#}"));
-                    return EventResult::Consumed(None);
-                }
-            }
-        }
         let mut cx = commands::Context {
             editor: context.editor,
             count: None,
@@ -1705,7 +1495,6 @@ impl Component for EditorView {
                 if mode != Mode::Insert {
                     doc.append_changes_to_history(view);
                 }
-                cx.editor.sync_review_comments();
 
                 EventResult::Consumed(None)
             }
@@ -1715,16 +1504,6 @@ impl Component for EditorView {
                 EventResult::Consumed(None)
             }
             Event::Key(mut key) => {
-                if cx.editor.mode == Mode::Insert
-                    && doc!(cx.editor).review_comment_target().is_some()
-                    && key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
-                {
-                    let view = cx.editor.tree.focus;
-                    cx.editor.cancel_review_comment(view);
-                    self.on_next_key = None;
-                    return EventResult::Consumed(None);
-                }
                 cx.editor.reset_idle_timer();
                 canonicalize_key(&mut key);
 
@@ -1815,7 +1594,6 @@ impl Component for EditorView {
                 if mode != Mode::Insert {
                     doc.append_changes_to_history(view);
                 }
-                cx.editor.sync_review_comments();
                 let callback = if callbacks.is_empty() {
                     None
                 } else {
@@ -1839,7 +1617,6 @@ impl Component for EditorView {
             Event::FocusLost => {
                 if context.editor.config().auto_save.focus_lost {
                     let options = commands::WriteAllOptions {
-                        skip_read_only: true,
                         force: false,
                         write_scratch: false,
                         auto_format: false,
@@ -1856,7 +1633,6 @@ impl Component for EditorView {
     }
 
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
-        cx.editor.sync_review_comments();
         // clear with background color
         surface.set_style(area, cx.editor.theme.get("ui.background"));
         let config = cx.editor.config();
@@ -1865,7 +1641,7 @@ impl Component for EditorView {
         use helix_view::editor::BufferLine;
         let use_bufferline = match config.bufferline {
             BufferLine::Always => true,
-            BufferLine::Multiple if cx.editor.documents().count() > 1 => true,
+            BufferLine::Multiple if cx.editor.documents.len() > 1 => true,
             _ => false,
         };
 
@@ -1877,7 +1653,6 @@ impl Component for EditorView {
 
         // if the terminal size suddenly changed, we need to trigger a resize
         cx.editor.resize(editor_area);
-        cx.editor.sync_review_comments();
 
         if use_bufferline {
             Self::render_bufferline(cx.editor, area.with_height(1), surface);
@@ -1887,7 +1662,6 @@ impl Component for EditorView {
             .borrow_mut()
             .retain(|id| cx.editor.tree.try_get(id).is_some());
         for (view, is_focused) in cx.editor.tree.views() {
-            let view = view.review_view();
             let doc = cx.editor.document(view.doc).unwrap();
             self.render_view(cx.editor, doc, view, area, surface, is_focused);
         }

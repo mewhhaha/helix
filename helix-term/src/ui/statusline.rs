@@ -301,14 +301,7 @@ fn render_selections<'a, F>(context: &mut RenderContext<'a>, write: F)
 where
     F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
 {
-    let selection = context
-        .view
-        .diff_mode
-        .comment_cursor(context.doc, context.view.id)
-        .map_or_else(
-            || context.doc.selection(context.view.id),
-            |cursor| &cursor.ranges,
-        );
+    let selection = context.doc.selection(context.view.id);
     let count = selection.len();
     write(
         context,
@@ -324,14 +317,7 @@ fn render_primary_selection_length<'a, F>(context: &mut RenderContext<'a>, write
 where
     F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
 {
-    let tot_sel = context
-        .view
-        .diff_mode
-        .comment_cursor(context.doc, context.view.id)
-        .map_or_else(
-            || context.doc.selection(context.view.id).primary().len(),
-            |cursor| cursor.range.len(),
-        );
+    let tot_sel = context.doc.selection(context.view.id).primary().len();
     write(
         context,
         format!(" {} char{} ", tot_sel, if tot_sel == 1 { "" } else { "s" }).into(),
@@ -475,7 +461,7 @@ fn render_read_only_indicator<'a, F>(context: &mut RenderContext<'a>, write: F)
 where
     F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
 {
-    let title = if context.doc.readonly || context.doc.is_diff_mode_read_only() {
+    let title = if context.doc.readonly {
         " [readonly] "
     } else {
         ""
