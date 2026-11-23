@@ -44,33 +44,49 @@ pub(super) fn review_blocks(
 ) -> Vec<ReviewBlock> {
     let mut blocks = Vec::new();
     let reference = doc.review_diff_reference().unwrap_or("HEAD");
-    let located: Vec<_> = doc
-        .review_comments()
-        .iter()
-        .filter(|comment| doc.review_comment_visible(comment.id))
-        .filter_map(|comment| {
-            let text = match comment.anchor.side {
-                CommentSide::Current => doc.text(),
-                CommentSide::Base if comment.anchor.reference.as_deref() == Some(reference) => base,
-                _ => return None,
-            };
-            Some((comment, comment.anchor.locate(text.slice(..))?))
-        })
-        .collect();
+    let mut base_hash = None;
+    let mut located = Vec::new();
+    for thread in &doc.review_store().data().threads {
+        if thread.resolved
+            || !doc
+                .review_session()
+                .is_some_and(|review| thread.review_id == review.id && review.target == reference)
+        {
+            continue;
+        }
+        let range = match thread.anchor.side {
+            CommentSide::Current => doc.current_review_range(thread.id),
+            CommentSide::Base if thread.anchor.reference.as_deref() == Some(reference) => {
+                let hash = base_hash.get_or_insert_with(|| {
+                    crate::document::review_comments::content_hash(base.slice(..))
+                });
+                thread.locate(base.slice(..), hash)
+            }
+            _ => None,
+        };
+        if let Some(range) = range {
+            located.extend(
+                thread
+                    .messages
+                    .iter()
+                    .map(|message| (message, thread.anchor.side, range.clone())),
+            );
+        }
+    }
 
     for (index, deletion) in deletions.iter().enumerate() {
         let mut comments: Vec<_> = located
             .iter()
-            .filter(|(comment, range)| {
-                comment.anchor.side == CommentSide::Base
+            .filter(|(_, side, range)| {
+                *side == CommentSide::Base
                     && deletion
                         .before
                         .contains(&(base.char_to_line(range.start) as u32))
             })
             .collect();
-        comments.sort_by_key(|(comment, range)| (base.char_to_line(range.start), comment.id));
+        comments.sort_by_key(|(comment, _, range)| (base.char_to_line(range.start), comment.id));
         let mut first = deletion.before.start;
-        for (comment, range) in comments {
+        for (comment, _, range) in comments {
             let line = base.char_to_line(range.start) as u32;
             if first < line {
                 blocks.push(ReviewBlock {
@@ -108,8 +124,8 @@ pub(super) fn review_blocks(
             });
         }
     }
-    for (comment, range) in located {
-        if comment.anchor.side != CommentSide::Current {
+    for (comment, side, range) in located {
+        if side != CommentSide::Current {
             continue;
         }
         let line_start = doc

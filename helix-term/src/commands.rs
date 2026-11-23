@@ -1038,28 +1038,16 @@ fn goto_previous_buffer(cx: &mut Context) {
 }
 
 fn goto_buffer(editor: &mut Editor, direction: Direction, count: usize) {
-    let current = view!(editor).doc;
-
-    let id = match direction {
-        Direction::Forward => {
-            let iter = editor.documents.keys();
-            // skip 'count' times past current buffer
-            iter.cycle().skip_while(|id| *id != &current).nth(count)
-        }
-        Direction::Backward => {
-            let iter = editor.documents.keys();
-            // skip 'count' times past current buffer
-            iter.rev()
-                .cycle()
-                .skip_while(|id| *id != &current)
-                .nth(count)
-        }
+    let current = view!(editor).review_view().doc;
+    let ids: Vec<_> = editor.documents().map(Document::id).collect();
+    if let Some(index) = ids.iter().position(|id| *id == current) {
+        let count = count % ids.len();
+        let index = match direction {
+            Direction::Forward => (index + count) % ids.len(),
+            Direction::Backward => (index + ids.len() - count) % ids.len(),
+        };
+        editor.switch(ids[index], Action::Replace);
     }
-    .unwrap();
-
-    let id = *id;
-
-    editor.switch(id, Action::Replace);
 }
 
 fn extend_to_line_start(cx: &mut Context) {
@@ -3564,8 +3552,7 @@ fn buffer_picker(cx: &mut Context) {
 
     let mut items = cx
         .editor
-        .documents
-        .values()
+        .documents()
         .map(new_meta)
         .collect::<Vec<BufferMeta>>();
 

@@ -1,7 +1,7 @@
 //! Shared sidecar transactions for the editor and non-interactive review tools.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -66,7 +66,14 @@ pub struct ReviewSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSession {
     pub id: String,
+    /// Earlier versions issued the branchless ID before adopting a v1 review.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    aliases: Vec<String>,
     pub target: String,
+    /// An implicit editor session can be removed with its last note. Older v2
+    /// sidecars lack provenance, so retain their sessions conservatively.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) editor_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +84,10 @@ pub struct ReviewSession {
 }
 
 impl ReviewSession {
+    pub(crate) fn recognizes(&self, id: &str) -> bool {
+        self.id == id || self.aliases.iter().any(|alias| alias == id)
+    }
+
     pub fn new(
         target: String,
         branch: Option<String>,
@@ -98,7 +109,9 @@ impl ReviewSession {
         let now = timestamp();
         Self {
             id,
+            aliases: Vec::new(),
             target,
+            editor_only: false,
             branch,
             pr,
             snapshot,
@@ -124,6 +137,9 @@ pub struct ReviewThread {
     /// Position in the current file, updated separately from the original.
     pub anchor: CommentAnchor,
     pub original_anchor: CommentAnchor,
+    /// File version for which the editor persisted the mapped current-side range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) anchor_content_hash: Option<String>,
     /// Immutable snapshot against which the first message was written.
     pub snapshot: ReviewSnapshot,
     pub resolved: bool,
@@ -170,8 +186,9 @@ impl ReviewSidecar {
                 let mut sidecar = Self::default();
                 for comment in legacy.comments {
                     let target = comment.anchor.reference.as_deref().unwrap_or("HEAD");
-                    let session =
+                    let mut session =
                         ReviewSession::new(target.into(), None, None, ReviewSnapshot::default());
+                    session.editor_only = true;
                     if !sidecar.reviews.iter().any(|review| review.id == session.id) {
                         sidecar.reviews.push(session.clone());
                     }
@@ -182,6 +199,7 @@ impl ReviewSidecar {
                         id: comment.id,
                         review_id: session.id,
                         original_anchor: comment.anchor.clone(),
+                        anchor_content_hash: None,
                         anchor: comment.anchor,
                         snapshot: ReviewSnapshot::default(),
                         resolved: false,
@@ -223,6 +241,16 @@ impl ReviewSidecar {
                 .is_none_or(|id| reviews.contains(id)),
             "Unknown active review"
         );
+        let mut aliases = HashSet::new();
+        for review in &self.reviews {
+            ensure!(
+                review
+                    .aliases
+                    .iter()
+                    .all(|id| !id.is_empty() && !reviews.contains(id) && aliases.insert(id)),
+                "Invalid or ambiguous review alias"
+            );
+        }
         let mut threads = HashSet::new();
         let mut messages = HashSet::new();
         for thread in &self.threads {
@@ -254,6 +282,11 @@ impl ReviewSidecar {
 pub struct ReviewStore {
     pub(crate) data: ReviewSidecar,
     pub(crate) comments: Vec<ReviewComment>,
+    pub(super) locations: HashMap<u64, super::TrackedAnchor>,
+    pub(super) anchors_moved: bool,
+    /// Last snapshot adopted by this editor. Sidecar reloads can advance the
+    /// stored session while the open view still has its previous baseline.
+    pub(super) editor_snapshot: Option<(String, ReviewSnapshot)>,
     pub(crate) generation: u64,
     pub(crate) path: Option<PathBuf>,
     saved: Option<Vec<u8>>,
@@ -278,7 +311,7 @@ pub fn read_sidecar(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn lock(path: &Path, wait: bool) -> Result<File> {
+pub(super) fn lock(path: &Path, wait: bool) -> Result<File> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let file = OpenOptions::new()
@@ -310,23 +343,49 @@ impl ReviewStore {
     }
 
     pub fn load(&mut self, source: &Path) -> Result<bool> {
+        self.load_inner(source, false)
+    }
+
+    fn load_inner(&mut self, source: &Path, discard: bool) -> Result<bool> {
         let path = sidecar_path(source);
         let result = (|| {
             let stamp = file_stamp(&path)?;
             let bytes =
                 read_sidecar(&path).with_context(|| format!("Cannot read {}", path.display()))?;
             if self.path.as_ref() == Some(&path) {
-                if bytes == self.saved {
+                if !discard && bytes == self.saved {
                     self.stamp = stamp;
                     return Ok(false);
                 }
-                ensure!(!self.dirty, "Review sidecar changed outside Helix; finish or discard the pending comment first");
+                ensure!(discard || !self.dirty, "Review sidecar changed outside Helix; finish or discard the pending comment first");
             }
-            self.data = bytes
+            let data = bytes
                 .as_deref()
                 .map(ReviewSidecar::from_bytes)
                 .transpose()?
                 .unwrap_or_default();
+            // A concurrent reply or state change doesn't invalidate the editor's
+            // change tracking, even if the buffer has since gained duplicate text.
+            if self.path.as_ref() == Some(&path) && !self.locations.is_empty() {
+                let previous: HashMap<_, _> = self.data.threads.iter().map(|t| (t.id, t)).collect();
+                let mut locations = HashMap::new();
+                for thread in &data.threads {
+                    if previous.get(&thread.id).is_some_and(|old| {
+                        old.original_anchor == thread.original_anchor
+                            && old.snapshot == thread.snapshot
+                            && old.anchor == thread.anchor
+                            && old.anchor_content_hash == thread.anchor_content_hash
+                    }) {
+                        if let Some(location) = self.locations.remove(&thread.id) {
+                            locations.insert(thread.id, location);
+                        }
+                    }
+                }
+                self.locations = locations;
+            } else {
+                self.locations.clear();
+            }
+            self.data = data;
             self.path = Some(path);
             self.saved = bytes;
             self.stamp = stamp;
@@ -345,7 +404,7 @@ impl ReviewStore {
         self.save_locked(&path)
     }
 
-    fn save_locked(&mut self, path: &Path) -> Result<()> {
+    pub(super) fn save_locked(&mut self, path: &Path) -> Result<()> {
         if let Some(error) = &self.error {
             bail!("{error}");
         }
@@ -379,7 +438,9 @@ impl ReviewStore {
             self.saved = Some(bytes);
         }
         self.dirty = false;
-        self.stamp = file_stamp(path)?;
+        // The atomic replacement has committed. A failed metadata lookup only
+        // invalidates the polling cache and should not roll back in-memory data.
+        self.stamp = file_stamp(path).unwrap_or(None);
         Ok(())
     }
 
@@ -411,29 +472,76 @@ impl ReviewStore {
     }
 
     pub fn discard(&mut self, source: &Path) -> Result<()> {
-        self.dirty = false;
-        self.error = None;
-        self.path = None;
-        self.load(source)?;
+        self.load_inner(source, true)?;
         Ok(())
     }
 
     pub fn session(&self, id: &str) -> Option<&ReviewSession> {
-        self.data.reviews.iter().find(|review| review.id == id)
+        self.data
+            .reviews
+            .iter()
+            .find(|review| review.recognizes(id))
     }
 
     pub fn select(&mut self, mut session: ReviewSession) -> String {
-        let existing = self.data.reviews.iter_mut().find(|review| {
-            review.id == session.id
-                || (review.target == session.target
-                    && review.pr == session.pr
-                    && review.branch.is_none()
-                    && review.snapshot.head_commit.is_none())
+        // Adopt a legacy session once its real branch is known. Preserve thread
+        // IDs, and use the canonical session ID on subsequent starts.
+        // A metadata-less session requested while Git is initializing can
+        // have the same ID as a historical alias. Keep its existing owner.
+        if let Some(existing) = self.session(&session.id).filter(|r| r.id != session.id) {
+            let id = existing.id.clone();
+            if self.data.active_review.as_ref() != Some(&id) {
+                self.data.active_review = Some(id.clone());
+                self.changed();
+            }
+            return id;
+        }
+        let legacy = self.data.reviews.iter().position(|review| {
+            if review.id == session.id || review.target != session.target || review.pr != session.pr
+            {
+                return false;
+            }
+            if let Some(branch) = &review.branch {
+                return session.branch.as_ref() == Some(branch);
+            }
+            review.snapshot.head_commit.is_none()
+                || (session.branch.is_none()
+                    && review.snapshot.head_commit == session.snapshot.head_commit)
         });
-        if let Some(existing) = existing {
-            session.id = existing.id.clone();
-            session.created_at = existing.created_at;
-            if existing.snapshot != session.snapshot || existing.branch != session.branch {
+        if let Some(index) = legacy {
+            // Old v2 writers could already have created both a legacy and a
+            // canonical session for this branch. Reunite their threads.
+            let legacy = self.data.reviews.remove(index);
+            session.created_at = session.created_at.min(legacy.created_at);
+            session.editor_only &= legacy.editor_only;
+            session.aliases.extend(legacy.aliases);
+            session.aliases.push(legacy.id.clone());
+            for thread in &mut self.data.threads {
+                if thread.review_id == legacy.id {
+                    thread.review_id.clone_from(&session.id);
+                }
+            }
+            self.changed();
+        }
+        if let Some(existing) = self
+            .data
+            .reviews
+            .iter_mut()
+            .find(|review| review.id == session.id)
+        {
+            for alias in &existing.aliases {
+                if !session.aliases.contains(alias) {
+                    session.aliases.push(alias.clone());
+                }
+            }
+            session.editor_only &= existing.editor_only;
+            session.created_at = session.created_at.min(existing.created_at);
+            if existing.snapshot != session.snapshot
+                || existing.branch != session.branch
+                || existing.editor_only != session.editor_only
+                || existing.created_at != session.created_at
+                || existing.aliases != session.aliases
+            {
                 *existing = session.clone();
                 self.changed();
             }
@@ -449,9 +557,13 @@ impl ReviewStore {
     }
 
     pub fn activate(&mut self, id: &str) -> Result<()> {
-        ensure!(self.session(id).is_some(), "Unknown review {id}");
-        if self.data.active_review.as_deref() != Some(id) {
-            self.data.active_review = Some(id.into());
+        let id = self
+            .session(id)
+            .with_context(|| format!("Unknown review {id}"))?
+            .id
+            .clone();
+        if self.data.active_review.as_ref() != Some(&id) {
+            self.data.active_review = Some(id);
             self.changed();
         }
         Ok(())
@@ -481,17 +593,18 @@ impl ReviewStore {
         author: String,
         text: String,
     ) -> Result<u64> {
-        let snapshot = self
+        let session = self
             .session(review_id)
-            .context("Review session is missing")?
-            .snapshot
-            .clone();
+            .context("Review session is missing")?;
+        let review_id = session.id.clone();
+        let snapshot = session.snapshot.clone();
         let id = self.allocate_id()?;
         let now = timestamp();
         self.data.threads.push(ReviewThread {
             id,
-            review_id: review_id.into(),
+            review_id,
             original_anchor: anchor.clone(),
+            anchor_content_hash: None,
             anchor,
             snapshot,
             resolved: false,
@@ -581,9 +694,13 @@ impl ReviewStore {
             .threads
             .retain(|thread| !thread.messages.is_empty());
         if self.data.threads.is_empty() {
-            self.data.reviews.clear();
-            self.data.active_review = None;
+            self.data.reviews.retain(|review| !review.editor_only);
+            if self.active().is_none() {
+                self.data.active_review = self.data.reviews.first().map(|review| review.id.clone());
+            }
         }
+        self.locations
+            .retain(|id, _| self.data.threads.iter().any(|thread| thread.id == *id));
         self.changed();
         self.rebuild_comments();
         Ok(())
@@ -600,9 +717,13 @@ impl ReviewStore {
             .threads
             .iter()
             .flat_map(|thread| {
-                thread.messages.iter().map(|message| ReviewComment {
+                let mut anchor = thread.anchor.clone();
+                if let Some(location) = self.locations.get(&thread.id) {
+                    anchor.range.clone_from(&location.range);
+                }
+                thread.messages.iter().map(move |message| ReviewComment {
                     id: message.id,
-                    anchor: thread.anchor.clone(),
+                    anchor: anchor.clone(),
                     text: message.text.clone(),
                 })
             })

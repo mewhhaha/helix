@@ -148,14 +148,19 @@ hx review resolve src/widget.rs --thread 1
 hx review list src/widget.rs --all
 ```
 
-Replace `REVIEW_ID` with the `review.id` returned by `start`. Every command
-returns JSON. Agents should pass that ID explicitly so another review cannot
-change their selected target. `add` requires the captured HEAD and file hash to
-still match, validates optional quoted code, and supports character columns or
-`--side base` for deleted code. `--body-file FILE` or `--body-file -` accepts
-multiline input. Repeat `start` after code changes to refresh the snapshot;
-existing threads keep their originals, and missing or ambiguous anchors are
-reported as outdated. `hx review --help` documents all options, including
+Replace `REVIEW_ID` with the `review.id` returned by `start`. Review operations
+write JSON to stdout on success or a JSON error to stderr on failure. Pass the
+review ID explicitly to keep another agent's target selection from affecting
+an `add`. The captured HEAD and file hash must still match. Use `--quote` to
+check the selected text and `--body-file FILE` or `--body-file -` for multiline
+input.
+
+Use `--side base` for a range starting on a removed or replaced line. If a
+later edit restores that line, `list` reports the base-side thread as
+`outside_diff`. For files too large to diff, it reports `diff_unavailable`.
+Repeat `start` after code changes to refresh the snapshot. Existing threads
+keep their originals. Missing or ambiguous anchors are reported as outdated.
+`hx review --help` documents all options, including
 message editing, reopening, and removal. A fully deleted file can still receive
 base-side comments through its original path.
 

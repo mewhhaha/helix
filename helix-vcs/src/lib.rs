@@ -17,7 +17,7 @@ mod git;
 
 mod diff;
 
-pub use diff::{DiffHandle, Hunk};
+pub use diff::{diff_hunks, DiffHandle, Hunk};
 
 mod status;
 

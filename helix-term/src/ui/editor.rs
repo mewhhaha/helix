@@ -1312,9 +1312,15 @@ impl EditorView {
         event: &MouseEvent,
         cxt: &mut commands::Context,
     ) -> EventResult {
-        if event.kind != MouseEventKind::Moved {
-            self.handle_non_key_input(cxt)
+        if event.kind == MouseEventKind::Moved {
+            return EventResult::Ignored(None);
         }
+        if let Err(error) = cxt.editor.leave_review_comment(cxt.editor.tree.focus) {
+            cxt.editor
+                .set_error(format!("Cannot save review comment: {error:#}"));
+            return EventResult::Consumed(None);
+        }
+        self.handle_non_key_input(cxt);
 
         let config = cxt.editor.config();
         let MouseEvent {
@@ -1824,14 +1830,7 @@ impl Component for EditorView {
                 EventResult::Consumed(callback)
             }
 
-            Event::Mouse(event) => {
-                if let Err(error) = cx.editor.leave_review_comment(cx.editor.tree.focus) {
-                    cx.editor
-                        .set_error(format!("Cannot save review comment: {error:#}"));
-                    return EventResult::Consumed(None);
-                }
-                self.handle_mouse_event(event, &mut cx)
-            }
+            Event::Mouse(event) => self.handle_mouse_event(event, &mut cx),
             Event::IdleTimeout => self.handle_idle_timeout(&mut cx),
             Event::FocusGained => {
                 self.terminal_focused = true;

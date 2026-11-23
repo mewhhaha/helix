@@ -1925,6 +1925,7 @@ impl Document {
         // of the encoding.
         let transaction = helix_core::diff::compare_ropes(self.text(), &rope);
         self.apply(&transaction, view.id);
+        self.refresh_review_anchors_after_reload(!transaction.changes().is_empty());
         self.append_changes_to_history(view);
         self.reset_modified();
         self.pickup_last_saved_time();
@@ -2147,7 +2148,7 @@ impl Document {
         );
         self.modified_since_accessed = true;
         self.version += 1;
-        self.map_review_comments(changes, old_doc.slice(..));
+        self.map_review_comments(changes);
 
         for selection in self.selections.values_mut() {
             *selection = selection
@@ -2395,6 +2396,7 @@ impl Document {
         self.history.set(history);
 
         if success {
+            self.restore_original_review_ranges();
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
             // Sync with changes with the jumplist selections.
@@ -2488,6 +2490,7 @@ impl Document {
             }
         }
         if success {
+            self.restore_original_review_ranges();
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
             // Sync with changes with the jumplist selections.

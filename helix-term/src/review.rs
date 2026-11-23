@@ -51,33 +51,51 @@ struct Arguments {
     options: BTreeMap<String, String>,
 }
 
+fn command_options(command: &str) -> Option<&'static [&'static str]> {
+    Some(match command {
+        "start" => &["target", "pr"],
+        "list" => &["review", "all"],
+        "add" => &[
+            "review",
+            "line",
+            "end-line",
+            "start-column",
+            "end-column",
+            "side",
+            "quote",
+            "expected-head",
+            "expected-hash",
+            "author",
+            "body",
+            "body-file",
+        ],
+        "reply" => &["thread", "author", "body", "body-file"],
+        "edit" => &["message", "body", "body-file"],
+        "resolve" | "reopen" => &["thread"],
+        "remove" => &["message"],
+        _ => return None,
+    })
+}
+
+/// Disambiguate review commands when the directory also contains a path named `review`.
+pub fn is_subcommand(command: &str) -> bool {
+    matches!(command, "help" | "--help" | "-h") || command_options(command).is_some()
+}
+
 impl Arguments {
-    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
-        let command = args.next().context("Missing review command")?;
-        let allowed: &[&str] = match command.as_str() {
-            "start" => &["target", "pr"],
-            "list" => &["review", "all"],
-            "add" => &[
-                "review",
-                "line",
-                "end-line",
-                "start-column",
-                "end-column",
-                "side",
-                "quote",
-                "expected-head",
-                "expected-hash",
-                "author",
-                "body",
-                "body-file",
-            ],
-            "reply" => &["thread", "author", "body", "body-file"],
-            "edit" => &["message", "body", "body-file"],
-            "resolve" | "reopen" => &["thread"],
-            "remove" => &["message"],
-            _ => bail!("Unknown review command '{command}'; use hx review --help"),
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>> {
+        let Some(command) = args.next() else {
+            return Ok(None);
         };
+        if matches!(command.as_str(), "help" | "--help" | "-h") {
+            return Ok(None);
+        }
+        let allowed = command_options(&command)
+            .with_context(|| format!("Unknown review command '{command}'; use hx review --help"))?;
         let source = args.next().context("Specify the source file")?;
+        if matches!(source.as_str(), "--help" | "-h") {
+            return Ok(None);
+        }
         ensure!(
             !source.starts_with("--"),
             "Specify FILE before review options"
@@ -89,6 +107,9 @@ impl Arguments {
         );
         let mut options = BTreeMap::new();
         while let Some(arg) = args.next() {
+            if matches!(arg.as_str(), "--help" | "-h") {
+                return Ok(None);
+            }
             let name = arg
                 .strip_prefix("--")
                 .context("Expected a --review-option")?;
@@ -107,11 +128,11 @@ impl Arguments {
                 "Duplicate option {arg}"
             );
         }
-        Ok(Self {
+        Ok(Some(Self {
             command,
             source,
             options,
-        })
+        }))
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -262,6 +283,18 @@ fn line_range(args: &Arguments, text: &Rope) -> Result<Range<usize>> {
     Ok(start..end)
 }
 
+fn base_line_visible(base: &Rope, hunks: &[helix_vcs::Hunk], position: usize) -> bool {
+    let line = base.char_to_line(position) as u32;
+    // A trailing newline creates a sentinel line that the renderer omits.
+    if base.line(line as usize).len_chars() == 0 {
+        return false;
+    }
+    let next = hunks.partition_point(|hunk| hunk.before.end <= line);
+    hunks
+        .get(next)
+        .is_some_and(|hunk| hunk.before.contains(&line))
+}
+
 fn add(args: &Arguments) -> Result<Value> {
     let (text, encoding) = source_text(args)?;
     let body = args.body()?;
@@ -302,6 +335,12 @@ fn add(args: &Arguments) -> Result<Value> {
             _ => bail!("--side must be current or base"),
         };
         let range = line_range(args, &selected_text)?;
+        if side == CommentSide::Base {
+            let hunks = helix_vcs::diff_hunks(&selected_text, &text)
+                .context("File is too large to diff")?;
+            ensure!(base_line_visible(&selected_text, &hunks, range.start),
+                "Base-side comments must start on a removed or replaced line; use --side current for unchanged lines");
+        }
         if let Some(quote) = args.get("quote") {
             ensure!(
                 selected_text
@@ -341,38 +380,66 @@ fn list(args: &Arguments) -> Result<Value> {
         Some(selected_review(args, &store)?.id.clone())
     };
     let (text, encoding) = source_text(args)?;
+    struct Base {
+        text: Rope,
+        hash: String,
+        hunks: std::cell::OnceCell<Option<Vec<helix_vcs::Hunk>>>,
+    }
     let mut bases = BTreeMap::new();
+    let mut current_hash = None;
     let mut threads = Vec::new();
     for thread in &store.data().threads {
         if selected.as_ref().is_some_and(|id| *id != thread.review_id) {
             continue;
         }
         let review = store.session(&thread.review_id).unwrap();
-        let located = match thread.anchor.side {
-            CommentSide::Current => thread.anchor.locate(text.slice(..)),
-            CommentSide::Base => {
-                if !bases.contains_key(&review.id) {
-                    bases.insert(review.id.clone(), base_text(args, review, encoding).ok());
-                }
-                bases[&review.id]
-                    .as_ref()
-                    .and_then(|base| thread.anchor.locate(base.slice(..)))
-            }
-        };
-        let selected_text = if thread.anchor.side == CommentSide::Current {
-            Some(&text)
+        let base = if thread.anchor.side == CommentSide::Base {
+            bases
+                .entry(&review.id)
+                .or_insert_with(|| {
+                    let text = base_text(args, review, encoding).ok()?;
+                    Some(Base {
+                        hash: content_hash(text.slice(..)),
+                        text,
+                        hunks: Default::default(),
+                    })
+                })
+                .as_ref()
         } else {
-            bases.get(&review.id).and_then(Option::as_ref)
+            None
         };
-        let location = located.as_ref().zip(selected_text).map(|(range, text)| {
+        let selected_text = match thread.anchor.side {
+            CommentSide::Current => Some((
+                &text,
+                current_hash
+                    .get_or_insert_with(|| content_hash(text.slice(..)))
+                    .as_str(),
+            )),
+            CommentSide::Base => base.map(|base| (&base.text, base.hash.as_str())),
+        };
+        let located = selected_text.and_then(|(text, hash)| thread.locate(text.slice(..), hash));
+        let location = located.as_ref().zip(selected_text).map(|(range, (text, _))| {
             let start_line = text.char_to_line(range.start);
             let end_pos = range.end.saturating_sub(usize::from(!range.is_empty()));
             let end_line = text.char_to_line(end_pos);
             json!({ "range": range, "start_line": start_line + 1, "end_line": end_line + 1, "start_column": range.start - text.line_to_char(start_line) + 1 })
         });
+        let status = match (thread.resolved, &located, base) {
+            (true, _, _) => "resolved",
+            (_, None, _) => "outdated",
+            (_, Some(range), Some(base)) => match base
+                .hunks
+                .get_or_init(|| helix_vcs::diff_hunks(&base.text, &text))
+            {
+                None => "diff_unavailable",
+                Some(hunks) if !base_line_visible(&base.text, hunks, range.start) => "outside_diff",
+                Some(_) => "open",
+            },
+            _ => "open",
+        };
         threads.push(json!({
             "thread": thread,
-            "status": if thread.resolved { "resolved" } else if located.is_none() { "outdated" } else { "open" },
+            "status": status,
             "relocated": located.as_ref().is_some_and(|range| *range != thread.original_anchor.range),
             "location": location,
         }));
@@ -384,7 +451,10 @@ fn list(args: &Arguments) -> Result<Value> {
 
 /// Execute already separated `hx review ...` arguments and return JSON.
 pub fn execute(args: impl Iterator<Item = String>) -> Result<Value> {
-    let args = Arguments::parse(args)?;
+    execute_command(Arguments::parse(args)?.context("Expected a review command")?)
+}
+
+fn execute_command(args: Arguments) -> Result<Value> {
     match args.command.as_str() {
         "start" => {
             let (text, encoding) = source_text(&args)?;
@@ -432,17 +502,22 @@ pub fn execute(args: impl Iterator<Item = String>) -> Result<Value> {
 }
 
 pub fn run(args: Vec<String>) -> Result<i32> {
-    if args.is_empty()
-        || args
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
-    {
-        print!("{HELP}");
-    } else {
-        let value = execute(args.into_iter())?;
-        println!("{}", serde_json::to_string_pretty(&value)?);
+    let result =
+        Arguments::parse(args.into_iter()).and_then(|args| args.map(execute_command).transpose());
+    match result {
+        Ok(None) => {
+            print!("{HELP}");
+            Ok(0)
+        }
+        Ok(Some(value)) => {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("{}", json!({ "error": format!("{error:#}") }));
+            Ok(1)
+        }
     }
-    Ok(0)
 }
 
 #[cfg(all(test, feature = "git"))]

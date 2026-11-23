@@ -72,58 +72,107 @@ impl CommentAnchor {
         }
     }
 
-    /// Keep unchanged notes attached after lines are inserted before their anchor.
-    /// Ambiguous or missing context stays detached instead of pointing at other code.
-    pub fn locate(&self, text: RopeSlice) -> Option<Range<usize>> {
-        let quote_chars = self.quote.chars().count();
-        if self.range.start > self.range.end || quote_chars > self.range.len() {
-            return None;
-        }
-        let prefix_chars = self.prefix.chars().count();
-        let suffix_chars = self.suffix.chars().count();
-        let context_matches = |range: &Range<usize>| {
-            let prefix = if prefix_chars == 0 {
-                range.start == 0
-            } else {
-                range.start >= prefix_chars
-                    && text.slice(range.start - prefix_chars..range.start) == self.prefix
-            };
-            let suffix = if suffix_chars == 0 {
-                range.end == text.len_chars()
-            } else {
-                suffix_chars <= text.len_chars() - range.end
-                    && text.slice(range.end..range.end + suffix_chars) == self.suffix
-            };
-            prefix || suffix
-        };
-        let hash_matches = |range: &Range<usize>| {
-            self.selection_hash
+    fn selection_matches(&self, text: RopeSlice, range: &Range<usize>) -> bool {
+        let quote_len = self.quote.chars().count();
+        range.start <= range.end
+            && range.end <= text.len_chars()
+            && range.len() == self.range.len()
+            && quote_len <= range.len()
+            && text.slice(range.start..range.start + quote_len) == self.quote
+            && self
+                .selection_hash
                 .as_ref()
                 .is_none_or(|hash| *hash == content_hash(text.slice(range.clone())))
+    }
+
+    fn context_matches(&self, text: RopeSlice, range: &Range<usize>) -> bool {
+        let prefix = self.prefix.chars().count();
+        let suffix = self.suffix.chars().count();
+        let before = if prefix == 0 {
+            range.start == 0
+        } else {
+            range.start >= prefix && text.slice(range.start - prefix..range.start) == self.prefix
         };
-        if self.range.end <= text.len_chars()
-            && text.slice(self.range.start..self.range.start + quote_chars) == self.quote
-            && context_matches(&self.range)
-            && hash_matches(&self.range)
-        {
-            return Some(self.range.clone());
-        }
-        if self.quote.is_empty() {
+        let after = if suffix == 0 {
+            range.end == text.len_chars()
+        } else {
+            suffix <= text.len_chars() - range.end
+                && text.slice(range.end..range.end + suffix) == self.suffix
+        };
+        before || after
+    }
+
+    /// On externally changed text even the saved offset can point at a copy.
+    /// Accept only a unique match. Include overlapping occurrences.
+    pub fn locate(&self, text: RopeSlice) -> Option<Range<usize>> {
+        if self.range.start > self.range.end || self.quote.chars().count() > self.range.len() {
             return None;
         }
         let string = text.to_string();
-        let mut matches = string
-            .match_indices(&self.quote)
-            .filter_map(|(byte_start, _)| {
-                let start = text.byte_to_char(byte_start);
-                let end = start.checked_add(self.range.len())?;
-                let range = start..end;
-                (end <= text.len_chars() && context_matches(&range) && hash_matches(&range))
-                    .then_some(range)
-            });
-        let range = matches.next()?;
-        matches.next().is_none().then_some(range)
+        let mut offset = 0;
+        let mut found = None;
+        // Context and a short excerpt cannot disambiguate repetitive text.
+        // Bound candidate checks and total verification bytes per relocation.
+        let mut candidates = 4096usize;
+        let mut hash_budget = string.len().saturating_mul(2).max(64 * 1024);
+        while let Some(index) = string[offset..].find(&self.quote) {
+            candidates = candidates.checked_sub(1)?;
+            let byte = offset + index;
+            let start = text.byte_to_char(byte);
+            let end = start.checked_add(self.range.len())?;
+            let range = start..end;
+            if end <= text.len_chars() && self.context_matches(text, &range) {
+                if self.selection_hash.is_some() {
+                    hash_budget = hash_budget.checked_sub(text.slice(range.clone()).len_bytes())?;
+                }
+                if self.selection_matches(text, &range) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(range);
+                }
+            }
+            let Some(ch) = string[byte..].chars().next() else {
+                break;
+            };
+            offset = byte + ch.len_utf8();
+        }
+        found
     }
+}
+
+impl ReviewThread {
+    /// Offsets into the original file are authoritative only when the text
+    /// matches the immutable snapshot the reviewer actually saw.
+    pub fn locate(&self, text: RopeSlice, text_hash: &str) -> Option<Range<usize>> {
+        let original_hash = match self.anchor.side {
+            CommentSide::Current => Some(self.snapshot.content_hash.as_str()),
+            CommentSide::Base => self.snapshot.base_content_hash.as_deref(),
+        };
+        if original_hash == Some(text_hash) {
+            let range = &self.original_anchor.range;
+            if self.original_anchor.selection_matches(text, range) {
+                return Some(range.clone());
+            }
+        }
+        if self.anchor_content_hash.as_deref() == Some(text_hash) {
+            return self
+                .original_anchor
+                .selection_matches(text, &self.anchor.range)
+                .then(|| self.anchor.range.clone());
+        }
+        // The mapped range can shrink when the anchored code is deleted.
+        // Search using the immutable selection's original length and context.
+        self.original_anchor.locate(text)
+    }
+}
+
+/// Editor-local positions. Source edits move these without dirtying messages
+/// or publishing coordinates from an unsaved buffer.
+#[derive(Clone)]
+pub(super) struct TrackedAnchor {
+    range: Range<usize>,
+    matches: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,11 +222,89 @@ impl Document {
             .is_diff_mode_read_only()
             .then(|| self.review_session().map(|review| review.id.clone()))
             .flatten();
-        self.review_comments.load(&source)?;
+        if self.review_comments.load(&source)? {
+            self.track_review_anchors();
+            if self.review_comments.editor_snapshot.is_none()
+                && self.review_session().is_some_and(|session| {
+                    session.snapshot.content_hash.is_empty()
+                        || session.snapshot.content_hash == content_hash(self.text().slice(..))
+                })
+            {
+                self.accept_review_snapshot();
+            }
+        }
         if let Some(id) = selected {
             self.restore_review_session(&id);
         }
         Ok(())
+    }
+
+    pub(super) fn refresh_review_anchors_after_reload(&mut self, text_changed: bool) {
+        // An external edit can insert an identical copy at the old offset.
+        // Validate against the new text, including previously detached threads.
+        if text_changed && !self.review_comments.locations.is_empty() {
+            self.review_comments.locations.clear();
+            self.review_comments.generation = self.review_comments.generation.wrapping_add(1);
+            self.review_comments.rebuild_comments();
+        }
+        self.track_review_anchors();
+    }
+
+    fn track_review_anchors(&mut self) {
+        let text = self.text.slice(..);
+        let store = &mut self.review_comments;
+        let mut hash = None;
+        let mut recovered = false;
+        for thread in &store.data.threads {
+            if thread.anchor.side != CommentSide::Current
+                || store
+                    .locations
+                    .get(&thread.id)
+                    .is_some_and(|location| location.matches)
+            {
+                continue;
+            }
+            let hash = hash.get_or_insert_with(|| content_hash(text));
+            if let Some(range) = thread.locate(text, hash) {
+                store.anchors_moved |= range != thread.anchor.range;
+                store.locations.insert(
+                    thread.id,
+                    TrackedAnchor {
+                        range,
+                        matches: true,
+                    },
+                );
+                recovered = true;
+            } else if thread.anchor_content_hash.as_ref() == Some(hash)
+                && thread.anchor.range.end <= text.len_chars()
+            {
+                store
+                    .locations
+                    .entry(thread.id)
+                    .or_insert_with(|| TrackedAnchor {
+                        range: thread.anchor.range.clone(),
+                        matches: false,
+                    });
+            }
+        }
+        if recovered {
+            store.generation = store.generation.wrapping_add(1);
+            store.rebuild_comments();
+        }
+    }
+
+    pub(crate) fn current_review_range(&self, thread: u64) -> Option<Range<usize>> {
+        self.review_comments
+            .locations
+            .get(&thread)
+            .filter(|location| location.matches)
+            .map(|location| location.range.clone())
+    }
+
+    pub(crate) fn accept_review_snapshot(&mut self) {
+        self.review_comments.editor_snapshot = self
+            .review_session()
+            .map(|session| (session.id.clone(), session.snapshot.clone()));
     }
 
     pub fn review_store(&self) -> &ReviewStore {
@@ -199,14 +326,15 @@ impl Document {
     }
 
     pub(crate) fn restore_review_session(&mut self, id: &str) {
-        if self.review_comments.session(id).is_some() {
-            self.review_comments.data.active_review = Some(id.into());
+        if let Some(session) = self.review_comments.session(id) {
+            self.review_comments.data.active_review = Some(session.id.clone());
         }
     }
 
     pub fn begin_review_session(&mut self, pr: Option<String>) -> Result<()> {
         let was_dirty = self.review_comments.dirty;
-        self.select_review_session(pr)?;
+        self.select_review_session(pr, true)?;
+        self.track_review_anchors();
         if !self.review_comments.data.threads.is_empty() && self.review_comments.dirty {
             self.save_review_comments()?;
         } else {
@@ -231,7 +359,7 @@ impl Document {
         })
     }
 
-    pub fn select_review_session(&mut self, pr: Option<String>) -> Result<String> {
+    fn select_review_session(&mut self, pr: Option<String>, refresh: bool) -> Result<String> {
         self.load_review_comments()?;
         let target = self.review_diff_reference().unwrap_or("HEAD").to_owned();
         let revision = self
@@ -259,15 +387,60 @@ impl Document {
                         .map(|handle| content_hash(handle.load().diff_base().slice(..)))
                 }),
         };
-        Ok(self
-            .review_comments
-            .select(ReviewSession::new(target, branch, pr, snapshot)))
+        let mut session = ReviewSession::new(target, branch, pr, snapshot);
+        if let Some(saved) = self.review_comments.session(&session.id) {
+            let expected = &saved.snapshot;
+            let actual = &session.snapshot;
+            let observed = self
+                .review_comments
+                .editor_snapshot
+                .as_ref()
+                .filter(|(id, _)| saved.recognizes(id))
+                .map(|(_, snapshot)| snapshot);
+            let changed_externally = observed.is_some_and(|snapshot| snapshot != expected);
+            let different_base = expected.head_commit.is_some()
+                && (expected.head_commit != actual.head_commit
+                    || expected.target_commit != actual.target_commit
+                    || expected.base_commit != actual.base_commit
+                    || expected.base_content_hash != actual.base_content_hash);
+            if !refresh && expected != actual && (different_base || changed_externally) {
+                bail!("Review snapshot changed; reconcile any local source edits and run :review-mode {} before adding a comment", session.target);
+            }
+            // A newly discovered sidecar may describe a newer on-disk file
+            // than this buffer. Conversely, an old sidecar can legitimately
+            // be refreshed for a newly saved file. Check the source on this
+            // conflict only, including when the user explicitly enters review.
+            if observed != Some(expected)
+                && !expected.content_hash.is_empty()
+                && expected.content_hash != actual.content_hash
+                && !self.matches_review_source()?
+            {
+                bail!("Review source differs from disk; reconcile any local edits and refresh the review before adding a comment");
+            }
+        }
+        session.editor_only = true;
+        let id = self.review_comments.select(session);
+        self.accept_review_snapshot();
+        Ok(id)
+    }
+
+    fn matches_review_source(&self) -> Result<bool> {
+        let path = self
+            .path()
+            .context("Review comments require a source path")?;
+        match std::fs::File::open(path) {
+            Ok(mut file) => {
+                let (disk, ..) = super::from_reader(&mut file, Some(self.encoding()))?;
+                Ok(&disk == self.text())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(self.text().len_chars() == 0)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn add_review_comment(&mut self, anchor: CommentAnchor) -> Result<u64> {
-        if let Some(error) = &self.review_comments.error {
-            bail!("{error}");
-        }
         if self.path().is_none() {
             bail!("Save this buffer to a file before adding review comments");
         }
@@ -288,9 +461,9 @@ impl Document {
         }
         .to_owned();
         let id = if self.review_diff_reference().unwrap_or("HEAD") == target {
-            self.select_review_session(None)?
+            self.select_review_session(None, false)?
         } else {
-            self.review_comments.select(ReviewSession::new(
+            let mut session = ReviewSession::new(
                 target,
                 None,
                 None,
@@ -298,10 +471,21 @@ impl Document {
                     content_hash: content_hash(self.text().slice(..)),
                     ..ReviewSnapshot::default()
                 },
-            ))
+            );
+            session.editor_only = true;
+            self.review_comments.select(session)
         };
-        self.review_comments
-            .add(&id, anchor, default_author(), String::new())
+        let location = (anchor.side == CommentSide::Current).then(|| TrackedAnchor {
+            range: anchor.range.clone(),
+            matches: true,
+        });
+        let thread = self
+            .review_comments
+            .add(&id, anchor, default_author(), String::new())?;
+        if let Some(location) = location {
+            self.review_comments.locations.insert(thread, location);
+        }
+        Ok(thread)
     }
 
     pub fn reply_review_comment(&mut self, thread: u64) -> Result<u64> {
@@ -349,7 +533,9 @@ impl Document {
         let result = if was_dirty {
             self.load_review_comments()
         } else if let Some(path) = self.path().map(Path::to_owned) {
-            self.review_comments.discard(&path)
+            self.review_comments
+                .discard(&path)
+                .map(|()| self.track_review_anchors())
         } else {
             Ok(())
         };
@@ -373,55 +559,147 @@ impl Document {
         text: &Rope,
         path: &Path,
     ) -> Result<()> {
-        if self.review_comments.dirty
-            && !self.review_comments().is_empty()
+        if self.review_comments.anchors_moved
             && !self.is_diff_mode_read_only()
             && self.path() == Some(path)
             && self.text().is_instance(text)
         {
-            self.save_review_comments()?;
+            // Get the latest agent edits under the same lock as the write. A
+            // pending message edit still goes through the regular conflict check.
+            let _guard = store::lock(&sidecar_path(path), false)?;
+            self.load_review_comments()?;
+            self.restore_original_review_ranges();
+            let store = &mut self.review_comments;
+            let mut hash = None;
+            let mut original = Vec::new();
+            for (index, thread) in store.data.threads.iter_mut().enumerate() {
+                if let Some(location) = store.locations.get(&thread.id) {
+                    let hash = hash.get_or_insert_with(|| content_hash(text.slice(..)));
+                    if thread.anchor.range != location.range
+                        || thread.anchor_content_hash.as_ref() != Some(hash)
+                    {
+                        let old_range =
+                            std::mem::replace(&mut thread.anchor.range, location.range.clone());
+                        let old_hash = thread.anchor_content_hash.replace(hash.clone());
+                        original.push((index, old_range, old_hash));
+                    }
+                }
+            }
+            if store.dirty || !original.is_empty() {
+                if let Err(error) = store.save_locked(&sidecar_path(path)) {
+                    for (index, range, hash) in original {
+                        store.data.threads[index].anchor.range = range;
+                        store.data.threads[index].anchor_content_hash = hash;
+                    }
+                    return Err(error);
+                }
+            }
+            store.anchors_moved = false;
         }
         Ok(())
     }
 
-    pub(super) fn map_review_comments(&mut self, changes: &ChangeSet, old_text: RopeSlice) {
-        let mut mapped: Vec<_> = self
-            .review_comments
-            .data
-            .threads
-            .iter()
-            .enumerate()
-            .filter_map(|(index, thread)| {
-                (thread.anchor.side == CommentSide::Current)
-                    .then(|| thread.anchor.locate(old_text))
-                    .flatten()
-                    .map(|range| (index, range))
-            })
-            .collect();
-        let mut positions: Vec<_> = mapped
-            .iter_mut()
-            .flat_map(|(_, range)| {
-                [
-                    (&mut range.start, Assoc::After),
-                    (&mut range.end, Assoc::Before),
-                ]
-            })
-            .collect();
-        positions.sort_unstable_by_key(|(pos, _)| **pos);
-        changes.update_positions(positions.into_iter());
+    /// Undoing a deletion can restore surrounding text as well as the word
+    /// inside it. Recover its precise original coordinates from the snapshot.
+    pub(super) fn restore_original_review_ranges(&mut self) {
+        let store = &mut self.review_comments;
+        if !store.locations.values().any(|location| !location.matches) {
+            return;
+        }
+        let text = self.text.slice(..);
+        let hash = content_hash(text);
         let mut changed = false;
-        for (index, range) in mapped {
-            let start = range.start.min(self.text.len_chars());
-            let end = range.end.min(self.text.len_chars()).max(start);
-            let anchor = &mut self.review_comments.data.threads[index].anchor;
-            changed |= anchor.range != (start..end);
-            // Keep the quote and its fingerprint: editing the referenced code
-            // makes a thread outdated rather than silently changing its subject.
-            anchor.range = start..end;
+        for thread in &store.data.threads {
+            if let Some(location) = store.locations.get_mut(&thread.id) {
+                if !location.matches
+                    && thread.snapshot.content_hash == hash
+                    && thread
+                        .original_anchor
+                        .selection_matches(text, &thread.original_anchor.range)
+                {
+                    location.range.clone_from(&thread.original_anchor.range);
+                    location.matches = true;
+                    changed = true;
+                }
+            }
         }
         if changed {
-            self.review_comments.changed();
-            self.review_comments.rebuild_comments();
+            store.generation = store.generation.wrapping_add(1);
+            store.anchors_moved = true;
+            store.rebuild_comments();
+        }
+    }
+
+    pub(super) fn map_review_comments(&mut self, changes: &ChangeSet) {
+        let store = &mut self.review_comments;
+        if store.locations.is_empty() {
+            return;
+        }
+        // Map known positions directly. Only recheck the selected text when
+        // an edit touches it. Detached threads are searched on load, never
+        // once per keystroke.
+        let edits: Vec<_> = changes
+            .changes_iter()
+            .map(|(from, to, _)| from..to)
+            .collect();
+        let mut changed = false;
+        for thread in &store.data.threads {
+            let Some(location) = store.locations.get_mut(&thread.id) else {
+                continue;
+            };
+            let old = &location.range;
+            let touched = edits
+                .iter()
+                .any(|edit| edit.start < old.end && edit.end > old.start);
+            // Include replacement text at an edited boundary, so undo can
+            // restore the original selection even after a full replacement.
+            let replaced_start = edits
+                .iter()
+                .any(|edit| edit.start <= old.start && old.start < edit.end);
+            let replaced_end = edits
+                .iter()
+                .any(|edit| edit.start < old.end && old.end <= edit.end);
+            let start = changes.map_pos(
+                old.start,
+                if replaced_start || !location.matches {
+                    Assoc::Before
+                } else {
+                    Assoc::After
+                },
+            );
+            let end = changes
+                .map_pos(
+                    old.end,
+                    if replaced_end || !location.matches {
+                        Assoc::After
+                    } else {
+                        Assoc::Before
+                    },
+                )
+                .max(start);
+            let range = start..end;
+            let matches = if touched
+                || (!location.matches
+                    && edits
+                        .iter()
+                        .any(|edit| edit.start <= old.end && edit.end >= old.start))
+            {
+                thread
+                    .original_anchor
+                    .selection_matches(self.text.slice(..), &range)
+            } else {
+                location.matches
+            };
+            changed |= location.range != range || location.matches != matches;
+            location.range = range;
+            location.matches = matches;
+        }
+        // Even if the offsets stayed fixed, the edit can introduce an
+        // identical block elsewhere. Record the new fingerprint on source save.
+        store.anchors_moved = true;
+        if changed {
+            store.generation = store.generation.wrapping_add(1);
+            store.rebuild_comments();
         }
     }
 }

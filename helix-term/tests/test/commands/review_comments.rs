@@ -176,6 +176,15 @@ async fn normal_editing_commands_change_only_the_comment_and_keep_its_history() 
                 }),
             ),
             (Some("u"), Some(&|app| verify(app, "alpha alpha"))),
+            (
+                Some("gn"),
+                Some(&|app| {
+                    let (view, doc) = current_ref!(app.editor);
+                    assert!(view.review_source.is_none());
+                    assert_eq!(doc.path(), Some(source.as_path()));
+                    assert_status_not_error(&app.editor);
+                }),
+            ),
         ],
         false,
     )
@@ -358,48 +367,54 @@ async fn agent_updates_reload_while_drafts_keep_conflicting_writes() -> anyhow::
     }
     // Enter a real comment buffer, then let an agent save a concurrent edit.
     app.editor.focus_review_message(1)?;
-    send_keys(&mut app, "A local draft").await?;
+    send_keys(&mut app, "A local<ret>draft<up>").await?;
+    // Passive terminal motion and Insert-mode arrows must preserve an unsaved draft.
+    #[cfg(windows)]
+    use crossterm::event::{Event, KeyModifiers as Modifiers, MouseEvent, MouseEventKind};
+    #[cfg(not(windows))]
+    use termina::event::{Event, Modifiers, MouseEvent, MouseEventKind};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(Ok(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        row: 1,
+        column: 1,
+        modifiers: Modifiers::empty(),
+    })))?;
+    let mut events = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    assert!(app.event_loop_until_idle(&mut events).await);
+    assert_eq!(app.editor.mode(), helix_view::document::Mode::Insert);
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar_path(&source))?)?;
+    assert_eq!(data["threads"][0]["messages"][0]["text"], "Root note");
     ReviewStore::transaction(&source, |store| {
         assert!(store.set_text(1, "Agent changed root".into()));
         Ok(())
     })?;
     assert!(!app.editor.reload_review_comments());
-    test_key_sequences(
-        &mut app,
-        vec![
-            (
-                Some("<esc>"),
-                Some(&|app| {
-                    assert!(app
-                        .editor
-                        .status_msg
-                        .as_ref()
-                        .unwrap()
-                        .0
-                        .contains("changed outside Helix"));
-                    let data: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(sidecar_path(&source)).unwrap())
-                            .unwrap();
-                    assert_eq!(
-                        data["threads"][0]["messages"][0]["text"],
-                        "Agent changed root"
-                    );
-                }),
-            ),
-            (
-                Some("i<C-c>"),
-                Some(&|app| {
-                    let view = app.editor.tree.get(app.editor.tree.focus).review_view();
-                    let doc = app.editor.document(view.doc).unwrap();
-                    assert_eq!(doc.review_comment(1).unwrap().text, "Agent changed root");
-                    assert!(!doc.review_comments_dirty());
-                    assert_eq!(doc.text().to_string(), text);
-                }),
-            ),
-        ],
-        false,
-    )
-    .await?;
+    send_keys(&mut app, "<esc>").await?;
+    assert!(app
+        .editor
+        .status_msg
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("changed outside Helix"));
+    send_keys(&mut app, "i<C-c>").await?;
+    let (_, doc) = current_ref!(app.editor);
+    assert_eq!(doc.review_comment(1).unwrap().text, "Agent changed root");
+    assert!(!doc.review_comments_dirty());
+
+    app.editor.focus_review_message(1)?;
+    send_keys(&mut app, "A another draft").await?;
+    ReviewStore::transaction(&source, |store| {
+        assert!(store.set_text(1, "Agent changed it again".into()));
+        Ok(())
+    })?;
+    test_key_sequences(&mut app, vec![(Some("<esc>:q!<ret>"), None)], true).await?;
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar_path(&source))?)?;
+    assert_eq!(
+        data["threads"][0]["messages"][0]["text"],
+        "Agent changed it again"
+    );
     assert_eq!(std::fs::read_to_string(&source)?, text);
     Ok(())
 }

@@ -33,6 +33,19 @@ fn run(source: &Path, command: &str, options: &[&str]) -> Result<Value> {
 }
 
 #[test]
+fn help_is_recognized_only_in_command_and_option_positions() -> Result<()> {
+    let parse = |args: &[&str]| Arguments::parse(args.iter().map(|arg| (*arg).to_owned()));
+    assert!(parse(&["--help"])?.is_none());
+    assert!(parse(&["list", "help", "--help"])?.is_none());
+    for body in ["help", "--help", "-h"] {
+        let args = parse(&["reply", "help", "--thread", "1", "--body", body])?.unwrap();
+        assert_eq!(args.source.file_name().unwrap(), "help");
+        assert_eq!(args.body()?, body);
+    }
+    Ok(())
+}
+
+#[test]
 fn agent_review_preserves_pr_snapshots_scopes_threads_and_reports_outdated_code() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let repo = directory.path();
@@ -105,6 +118,15 @@ fn agent_review_preserves_pr_snapshots_scopes_threads_and_reports_outdated_code(
             "For consistency.\nSee the caller.",
         ],
     )?;
+    // Unchanged context is visible on the current side only.
+    assert!(run(
+        &source,
+        "add",
+        &["--side", "base", "--line", "1", "--body", "context"]
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("removed or replaced"));
     let removed = run(
         &source,
         "add",
@@ -193,6 +215,9 @@ fn agent_review_preserves_pr_snapshots_scopes_threads_and_reports_outdated_code(
         std::fs::read_to_string(&source)?,
         "inserted\ncommon\nlet tea = new;\n"
     );
+    std::fs::write(&source, "common\nlet café = old;\n")?;
+    let restored = run(&source, "list", &["--review", review_id])?;
+    assert_eq!(restored["threads"][1]["status"], "outside_diff");
     Ok(())
 }
 

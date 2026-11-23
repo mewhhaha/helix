@@ -18,8 +18,13 @@ fn setup_logging(verbosity: u64) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut argv = std::env::args().skip(1);
-    if argv.next().as_deref() == Some("review") {
+    let mut argv = std::env::args().skip(1).peekable();
+    if argv.next().as_deref() == Some("review")
+        && (argv
+            .peek()
+            .is_some_and(|arg| helix_term::review::is_subcommand(arg))
+            || !std::path::Path::new("review").exists())
+    {
         let exit_code = helix_term::review::run(argv.collect())?;
         std::process::exit(exit_code);
     }

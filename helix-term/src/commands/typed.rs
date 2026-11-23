@@ -122,9 +122,7 @@ fn quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow
     }
 
     cx.block_try_flush_writes()?;
-    cx.editor.close(view!(cx.editor).id);
-
-    Ok(())
+    cx.editor.close_view(view!(cx.editor).id, false)
 }
 
 fn force_quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
@@ -133,9 +131,7 @@ fn force_quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> 
     }
 
     cx.block_try_flush_writes()?;
-    cx.editor.close(view!(cx.editor).id);
-
-    Ok(())
+    cx.editor.close_view(view!(cx.editor).id, true)
 }
 
 fn open(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
@@ -184,16 +180,18 @@ fn buffer_close_by_ids_impl(
 ) -> anyhow::Result<()> {
     cx.block_try_flush_writes()?;
 
-    let (modified_ids, modified_names): (Vec<_>, Vec<_>) = doc_ids
-        .iter()
-        .filter_map(|&doc_id| {
-            if let Err(CloseError::BufferModified(name)) = cx.editor.close_document(doc_id, force) {
-                Some((doc_id, name))
-            } else {
-                None
+    let mut modified_ids = Vec::new();
+    let mut modified_names = Vec::new();
+    for &doc_id in doc_ids {
+        match cx.editor.close_document(doc_id, force) {
+            Ok(()) | Err(CloseError::DoesNotExist) => (),
+            Err(CloseError::BufferModified(name)) => {
+                modified_ids.push(doc_id);
+                modified_names.push(name);
             }
-        })
-        .unzip();
+            Err(CloseError::SaveError(error)) => return Err(error),
+        }
+    }
 
     if let Some(first) = modified_ids.first() {
         let current = doc!(cx.editor);
@@ -216,8 +214,7 @@ fn buffer_close_by_ids_impl(
 fn buffer_gather_paths_impl(editor: &mut Editor, args: Args) -> Vec<DocumentId> {
     // No arguments implies current document
     if args.is_empty() {
-        let doc_id = view!(editor).doc;
-        return vec![doc_id];
+        return vec![view!(editor).review_view().doc];
     }
 
     let mut nonexistent_buffers = vec![];
@@ -279,7 +276,7 @@ fn buffer_gather_others_impl(editor: &mut Editor, skip_visible: bool) -> Vec<Doc
         let visible_document_ids = editor
             .tree
             .views()
-            .map(|view| &view.0.doc)
+            .map(|(view, _)| view.review_view().doc)
             .collect::<HashSet<_>>();
         editor
             .documents()
@@ -287,7 +284,7 @@ fn buffer_gather_others_impl(editor: &mut Editor, skip_visible: bool) -> Vec<Doc
             .filter(|doc_id| !visible_document_ids.contains(doc_id))
             .collect()
     } else {
-        let current_document = &doc!(editor).id();
+        let current_document = &view!(editor).review_view().doc;
         editor
             .documents()
             .map(|doc| doc.id())
@@ -881,9 +878,8 @@ pub fn write_all_impl(
     let config = cx.editor.config();
     let saves: Vec<_> = cx
         .editor
-        .documents
-        .keys()
-        .cloned()
+        .documents()
+        .map(Document::id)
         .collect::<Vec<_>>()
         .into_iter()
         .filter_map(|id| {
@@ -1077,7 +1073,7 @@ fn quit_all_impl(cx: &mut compositor::Context, force: bool) -> anyhow::Result<()
     // close all views
     let views: Vec<_> = cx.editor.tree.views().map(|(view, _)| view.id).collect();
     for view_id in views {
-        cx.editor.close(view_id);
+        cx.editor.close_view(view_id, force)?;
     }
 
     Ok(())
@@ -2956,8 +2952,10 @@ fn review_info(
     let short = |commit: &Option<String>| {
         commit
             .as_deref()
-            .map_or("unknown", |commit| &commit[..commit.len().min(8)])
-            .to_owned()
+            .unwrap_or("unknown")
+            .chars()
+            .take(8)
+            .collect::<String>()
     };
     let mut status = format!(
         "Review {} ({}) · base {} · HEAD {}",
@@ -4601,10 +4599,8 @@ pub(super) fn execute_command(
 ) -> anyhow::Result<()> {
     if event == PromptEvent::Validate
         && doc!(cx.editor).review_comment_target().is_some()
-        && (matches!(
-            cmd.name,
-            "review-mode" | "goto" | "open" | "quit" | "quit!" | "quit-all" | "quit-all!"
-        ) || cmd.name.starts_with("buffer-")
+        && (matches!(cmd.name, "review-mode" | "goto" | "open")
+            || (cmd.name.starts_with("buffer-") && !cmd.name.starts_with("buffer-close"))
             || cmd.name.starts_with("hsplit")
             || cmd.name.starts_with("vsplit"))
     {

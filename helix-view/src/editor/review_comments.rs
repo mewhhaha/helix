@@ -117,9 +117,12 @@ impl Editor {
             })
             .collect();
         let mut changed = false;
-        for source in sources {
+        'sources: for source in sources {
             let doc = &self.documents[&source];
-            if doc.review_comments_dirty()
+            // Leave the sidecar unread until the requested target has finished loading.
+            // A later poll can then process any external change against that target.
+            if doc.review_diff_controller.is_running()
+                || doc.review_comments_dirty()
                 || !doc.review_store().externally_changed().unwrap_or(false)
             {
                 continue;
@@ -158,43 +161,71 @@ impl Editor {
             for (view, _) in editable {
                 if let Err(error) = self.leave_review_comment(view) {
                     self.set_error(format!("Cannot finish review comment: {error:#}"));
-                    continue;
+                    continue 'sources;
                 }
             }
             let doc = self.documents.get_mut(&source).unwrap();
-            let selected = doc.review_session().map(|review| review.id.clone());
+            let selected = doc.review_session().cloned();
             let generation = doc.review_comments_generation();
-            match doc.load_review_comments() {
-                Ok(()) => {
-                    // Another CLI session must not change this view's target.
-                    if let Some(id) = selected {
-                        doc.restore_review_session(&id);
+            if let Err(error) = doc.load_review_comments() {
+                self.set_error(format!("Cannot reload review comments: {error:#}"));
+                continue;
+            }
+            if generation != doc.review_comments_generation() {
+                changed = true;
+                for (view_id, cursor, focused) in cursors {
+                    let view = self.tree.get_mut(view_id);
+                    view.diff_mode.clear_cursor();
+                    if let Some(comment) = doc
+                        .review_comment(cursor.id)
+                        .filter(|_| doc.review_comment_visible(cursor.id))
+                    {
+                        let end = comment.text.chars().count();
+                        let ranges = cursor.ranges.transform(|mut range| {
+                            range.anchor = range.anchor.min(end);
+                            range.head = range.head.min(end);
+                            range
+                        });
+                        view.diff_mode
+                            .set_comment_selection(doc, view_id, cursor.id, ranges);
                     }
-                    if generation != doc.review_comments_generation() {
-                        changed = true;
-                        for (view_id, cursor, focused) in cursors {
-                            let view = self.tree.get_mut(view_id);
-                            view.diff_mode.clear_cursor();
-                            if let Some(comment) = doc
-                                .review_comment(cursor.id)
-                                .filter(|_| doc.review_comment_visible(cursor.id))
-                            {
-                                let end = comment.text.chars().count();
-                                let ranges = cursor.ranges.transform(|mut range| {
-                                    range.anchor = range.anchor.min(end);
-                                    range.head = range.head.min(end);
-                                    range
-                                });
-                                view.diff_mode
-                                    .set_comment_selection(doc, view_id, cursor.id, ranges);
-                            }
-                            if focused {
-                                view.ensure_cursor_in_view(doc, self.config.load().scrolloff);
-                            }
-                        }
+                    if focused {
+                        view.ensure_cursor_in_view(doc, self.config.load().scrolloff);
                     }
                 }
-                Err(error) => self.set_error(format!("Cannot reload review comments: {error:#}")),
+            }
+            let Some(previous) = selected else { continue };
+            let Some(session) = doc
+                .review_store()
+                .session(&previous.id)
+                .filter(|session| session.snapshot != previous.snapshot)
+            else {
+                continue;
+            };
+            if session.snapshot.content_hash
+                != crate::document::review_comments::content_hash(doc.text().slice(..))
+            {
+                let message = if doc.is_modified() {
+                    "Review source changed on disk; reconcile your local edits before refreshing the review"
+                } else {
+                    "Review source changed on disk; reload the buffer before adding a comment"
+                };
+                self.set_error(message);
+                changed = true;
+                continue;
+            }
+            let session_id = session.id.clone();
+            let target = session.target.clone();
+            let pr = session.pr.clone();
+            let view = self
+                .tree
+                .views()
+                .find(|(view, _)| view.doc == source && view.diff_mode.enabled())
+                .map(|(view, _)| view.id);
+            if let Some(view) = view {
+                if let Err(error) = self.prepare_review_diff(view, target, pr, Some(session_id)) {
+                    self.set_error(format!("Cannot refresh review baseline: {error:#}"));
+                }
             }
         }
         changed
@@ -359,6 +390,9 @@ impl Editor {
         {
             return Ok(());
         }
+        if view_id == self.tree.focus {
+            self.enter_normal_mode();
+        }
         {
             let view = self.tree.get_mut(view_id);
             let doc = self.documents.get_mut(&view.doc).unwrap();
@@ -369,8 +403,20 @@ impl Editor {
         let mut source = *view.review_source.take().unwrap();
         source.area = view.area;
         *view = source;
-        self.mode = Mode::Normal;
         Ok(())
+    }
+
+    pub(super) fn finish_review_comment_on_close(
+        &mut self,
+        view: ViewId,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        if force && self.tree.get(view).review_source.is_some() {
+            self.cancel_review_comment(view);
+            Ok(())
+        } else {
+            self.leave_review_comment(view)
+        }
     }
 
     pub fn cancel_review_comment(&mut self, view_id: ViewId) {
@@ -389,7 +435,9 @@ impl Editor {
             .unwrap()
             .cancel_review_comment_edit(target.id, target.previous, target.was_dirty);
         self.remove_review_comment_buffers(target.source, Some(target.id));
-        self.mode = Mode::Normal;
+        if view_id == self.tree.focus {
+            self.mode = Mode::Normal;
+        }
     }
 
     pub fn remove_focused_review_comment(&mut self) -> anyhow::Result<()> {
@@ -417,7 +465,7 @@ impl Editor {
         let Some((source_id, id)) = self.documents[&view.doc].review_comment_target() else {
             return Ok(false);
         };
-        if self.mode == Mode::Select || self.documents[&view.doc].selection(view_id).len() != 1 {
+        if self.mode != Mode::Normal || self.documents[&view.doc].selection(view_id).len() != 1 {
             return Ok(false);
         }
         self.sync_review_comment(view_id, true)?;

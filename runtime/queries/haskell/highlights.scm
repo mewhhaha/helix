@@ -130,72 +130,59 @@
 
 ; ----------------------------------------------------------------------------
 ; Functions and variables
-(decl/signature
-  [
-   name: (variable) @function
-   names: (binding_list (variable) @function)
-  ])
-
 (decl/function
-  [
-   name: (variable) @function
-   names: (binding_list (variable) @function)
-  ])
-
-(decl/bind
-  [
-   name: (variable) @function
-   names: (binding_list (variable) @function)
-  ])
+  name: (variable) @function)
 
 (decl/bind
   name: (variable) @variable)
 
-; Consider signatures (and accompanying functions)
-; with only one value on the rhs as variables
 (decl/signature
-  name: (variable) @variable
-  type: (type))
+  [
+    name: (variable) @variable
+    names: (binding_list (variable) @variable)
+  ])
 
-((decl/signature
-  name: (variable) @variable.name
-  type: (type))
-  .
-  (decl
-    [
-      (signature name: (variable) @variable)
-      (function name: (variable) @variable)
-      (bind name: (variable) @variable)
+; Function types and IO actions, including parenthesized signatures.
+; Queries cannot recurse through redundant parens. For deeper wrappers, match
+; the entire inner type: a chain of named types connected by arrows, or IO
+; applied to a named type or unit. An arrow inside a type argument is a value.
+(decl/signature
+  [
+    name: (variable) @function
+    names: (binding_list (variable) @function)
+  ]
+  type: [
+    (function) (linear_function) (context) (forall) (forall_required)
+    (type/apply constructor: [(name) @type (qualified id: (name) @type)])
+    (type/parens type: (type/parens) @_nested)
+    (type/parens type: [
+      (function) (linear_function) (context) (forall) (forall_required)
+      (type/apply constructor: [(name) @type (qualified id: (name) @type)])
     ])
-    match: (_)
-  (#eq? @variable.name @variable))
-
-; but consider a type that involves 'IO' a decl/function
-(decl/signature
-  name: (variable) @function
-  type: (type/apply
-    constructor: (name) @type)
+  ]
+  (#match? @_nested "^[\\s(]+(?:(?:[\\w.']+(?:\\s+[\\w.']+)*\\s*(?:->|→)\\s*)+[\\w.']+(?:\\s+[\\w.']+)*|(?:[\\w']+\\.)*IO(?:\\s*\\(\\s*\\)|\\s+[\\w.']+))[\\s)]+$")
   (#eq? @type "IO"))
 
+; A binding without arguments can implement the preceding function signature.
 ((decl/signature
-  name: (variable) @function.name
-  type: (type/apply
-    constructor: (name) @type)
-  (#eq? @type "IO"))
-  .
-  (decl
-    [
-      (signature name: (variable) @function)
-      (function name: (variable) @function)
-      (bind name: (variable) @function)
+  [
+    name: (variable) @_name @function
+    names: (binding_list (variable) @_name @function)
+  ]
+  type: [
+    (function) (linear_function) (context) (forall) (forall_required)
+    (type/apply constructor: [(name) @type (qualified id: (name) @type)])
+    (type/parens type: (type/parens) @_nested)
+    (type/parens type: [
+      (function) (linear_function) (context) (forall) (forall_required)
+      (type/apply constructor: [(name) @type (qualified id: (name) @type)])
     ])
-    match: (_)
-  (#eq? @function.name @function))
-
-((decl/signature) @function
-  .
-  (decl/function
-    name: (variable) @function))
+  ])
+  . [(comment) (haddock)]* .
+  (decl/bind name: (variable) @_binding @function)
+  (#match? @_nested "^[\\s(]+(?:(?:[\\w.']+(?:\\s+[\\w.']+)*\\s*(?:->|→)\\s*)+[\\w.']+(?:\\s+[\\w.']+)*|(?:[\\w']+\\.)*IO(?:\\s*\\(\\s*\\)|\\s+[\\w.']+))[\\s)]+$")
+  (#eq? @type "IO")
+  (#eq? @_name @_binding))
 
 (decl/bind
   name: (variable) @function
@@ -364,24 +351,13 @@
   name: (variable) @function
   (#eq? @function "main"))
 
-; scoped function types (func :: a -> b)
+; Scoped function types (func :: a -> b).
 (signature
   pattern: (pattern/variable) @function
-  type: (quantified_type))
-
-; signatures that have a function type
-; + binds that follow them
-(decl/signature
-  name: (variable) @function
-  type: (quantified_type))
-
-((decl/signature
-  name: (variable) @function.name
-  type: (quantified_type))
-  .
-  (decl/bind
-    (variable) @function)
-  (#eq? @function @function.name))
+  type: [
+    (function) (linear_function) (context) (forall) (forall_required)
+    (type/parens type: [(function) (linear_function) (context) (forall) (forall_required)])
+  ])
 
 ; ----------------------------------------------------------------------------
 ; Types

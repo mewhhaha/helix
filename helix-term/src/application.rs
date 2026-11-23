@@ -47,6 +47,13 @@ use std::{
 type CursorSmearIdentity = (ViewId, DocumentId, ViewPosition, helix_view::document::Mode);
 type CursorSmearEditorIdentity = (ViewId, DocumentId, helix_view::document::Mode);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorLocation {
+    Source(usize),
+    Deleted { line: usize, column: usize },
+    Comment { id: u64, head: usize, forward: bool },
+}
+
 const CURSOR_SMEAR_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 struct CursorSmearFrame {
@@ -106,7 +113,7 @@ pub struct Application {
 
     theme_mode: Option<theme::Mode>,
     cursor_smear: ui::cursor_graphics::CursorGraphics<CursorSmearEditorIdentity>,
-    cursor_smear_last_position: Option<(CursorSmearIdentity, usize)>,
+    cursor_smear_last_position: Option<(CursorSmearIdentity, CursorLocation)>,
     cursor_smear_frame: Option<CursorSmearFrame>,
     cursor_smear_terminal_color: Option<Color>,
     pending_lsp_messages: std::collections::VecDeque<diagnostic_batch::PreparedMessage>,
@@ -363,23 +370,36 @@ impl Application {
                         .map_or(1, |cell| cell.width().max(1) as u16)
                 })
                 .unwrap_or(1);
-            let (view, doc) = current_ref!(self.editor);
-            let document_cursor = doc
-                .selection(view.id)
-                .primary()
-                .cursor(doc.text().slice(..));
+            let view = self.editor.tree.get(identity.0).review_view();
+            let doc = &self.editor.documents[&view.doc];
+            let location = if let Some(cursor) = view.diff_mode.comment_cursor(doc, view.id) {
+                CursorLocation::Comment {
+                    id: cursor.id,
+                    head: cursor.range.head,
+                    forward: cursor.range.head > cursor.range.anchor,
+                }
+            } else if let Some(cursor) = view.diff_mode.cursor(doc, view.id) {
+                CursorLocation::Deleted {
+                    line: cursor.before.start as usize + cursor.row,
+                    column: cursor.column,
+                }
+            } else {
+                CursorLocation::Source(
+                    doc.selection(view.id)
+                        .primary()
+                        .cursor(doc.text().slice(..)),
+                )
+            };
             if self
                 .cursor_smear_last_position
-                .is_some_and(|(previous, cursor)| {
-                    previous.2 != identity.2 && cursor == document_cursor
-                })
+                .is_some_and(|(previous, cursor)| previous.2 != identity.2 && cursor == location)
             {
                 // Scrolling alone moves the text underneath a stationary document
                 // cursor. Cursor jumps may scroll too, and still animate on screen.
                 self.cursor_smear.clear();
                 self.cursor_smear_last_position = None;
             }
-            self.cursor_smear_last_position = Some((identity, document_cursor));
+            self.cursor_smear_last_position = Some((identity, location));
             let changed = self.cursor_smear.update(
                 pos,
                 bounds,
@@ -525,7 +545,8 @@ impl Application {
         {
             return None;
         }
-        let (view, doc) = current_ref!(self.editor);
+        let view = self.editor.tree.get(self.editor.tree.focus).review_view();
+        let doc = &self.editor.documents[&view.doc];
         Some((
             (
                 view.id,

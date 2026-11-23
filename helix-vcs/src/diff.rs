@@ -16,6 +16,14 @@ pub use imara_diff::Hunk;
 mod line_cache;
 mod worker;
 
+/// Compute the same line hunks used by the editor for a one-shot review.
+pub fn diff_hunks(base: &Rope, current: &Rope) -> Option<Vec<Hunk>> {
+    let lines = line_cache::InternedRopeLines::new(base.clone(), current.clone());
+    let mut diff = imara_diff::Diff::default();
+    worker::perform_diff(&mut diff, lines.interned_lines()?);
+    Some(diff.hunks().collect())
+}
+
 /// A rendering lock passed to the differ the prevents redraws from occurring
 struct RenderLock {
     pub lock: RenderLockGuard,

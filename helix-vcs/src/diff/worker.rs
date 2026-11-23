@@ -37,7 +37,7 @@ impl DiffWorker {
     pub async fn run(mut self, diff_base: Rope, doc: Rope) {
         let mut interner = InternedRopeLines::new(diff_base, doc);
         if let Some(lines) = interner.interned_lines() {
-            self.perform_diff(lines);
+            perform_diff(&mut self.diff_alloc, lines);
         }
         self.apply_hunks(interner.diff_base(), interner.doc());
         // Initial publication has no queued update to request the next frame.
@@ -53,7 +53,7 @@ impl DiffWorker {
                 }
 
                 if let Some(lines) = interner.interned_lines() {
-                    self.perform_diff(lines)
+                    perform_diff(&mut self.diff_alloc, lines)
                 } else {
                     self.diff_alloc = imara_diff::Diff::default();
                 }
@@ -85,22 +85,20 @@ impl DiffWorker {
         drop(diff);
         self.diff_finished_notify.notify_waiters();
     }
+}
 
-    fn perform_diff(&mut self, input: &InternedInput<RopeSlice>) {
-        self.diff_alloc.compute_with(
-            ALGORITHM,
-            &input.before,
-            &input.after,
-            input.interner.num_tokens(),
-        );
-        self.diff_alloc.postprocess_with(
-            &input.before,
-            &input.after,
-            IndentHeuristic::new(|token| {
-                IndentLevel::for_ascii_line(input.interner[token].bytes(), 4)
-            }),
-        );
-    }
+pub(super) fn perform_diff(diff: &mut imara_diff::Diff, input: &InternedInput<RopeSlice>) {
+    diff.compute_with(
+        ALGORITHM,
+        &input.before,
+        &input.after,
+        input.interner.num_tokens(),
+    );
+    diff.postprocess_with(
+        &input.before,
+        &input.after,
+        IndentHeuristic::new(|token| IndentLevel::for_ascii_line(input.interner[token].bytes(), 4)),
+    );
 }
 
 struct EventAccumulator {
