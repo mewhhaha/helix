@@ -1224,24 +1224,24 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             let loader = cx.editor.syn_loader.load();
             let config = cx.editor.config();
 
-            let syntax_highlighter =
-                EditorView::doc_syntax_highlighter(doc, offset.anchor, area.height, &loader);
+            let annotations = TextAnnotations::default();
+            let ranges =
+                EditorView::highlight_ranges(doc, offset, inner, &cx.editor.theme, &annotations);
             let mut overlay_highlights = Vec::new();
             if doc
                 .language_config()
                 .and_then(|config| config.rainbow_brackets)
                 .unwrap_or(config.rainbow_brackets)
             {
-                if let Some(overlay) = EditorView::doc_rainbow_highlights(
+                EditorView::doc_rainbow_highlights(
                     doc,
-                    offset.anchor,
-                    area.height,
+                    &ranges,
                     &cx.editor.theme,
                     &loader,
-                ) {
-                    overlay_highlights.push(overlay);
-                }
+                    &mut overlay_highlights,
+                );
             }
+            let syntax_highlighter = EditorView::doc_syntax_highlighter(doc, ranges, &loader);
 
             EditorView::doc_diagnostics_highlights_into(
                 doc,
@@ -1278,7 +1278,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 doc,
                 offset,
                 // TODO: compute text annotations asynchronously here (like inlay hints)
-                &TextAnnotations::default(),
+                &annotations,
                 syntax_highlighter,
                 overlay_highlights,
                 &cx.editor.theme,

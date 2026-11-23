@@ -612,7 +612,14 @@ impl<'a> TextAnnotations<'a> {
         key
     }
 
-    /// Stateful line annotations cannot yet be restored from a formatter checkpoint.
+    pub fn is_empty(&self) -> bool {
+        !self.has_inline_or_overlay() && !self.has_line_annotations()
+    }
+
+    pub fn has_inline_or_overlay(&self) -> bool {
+        !self.inline_annotations.is_empty() || !self.overlays.is_empty()
+    }
+
     pub fn has_line_annotations(&self) -> bool {
         !self.line_annotations.is_empty()
     }

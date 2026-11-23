@@ -160,28 +160,30 @@ impl EditorView {
             decorations.add_decoration(line_decoration);
         }
 
-        let syntax_highlighter =
-            Self::doc_syntax_highlighter(doc, view_offset.anchor, inner.height, &loader);
+        let ranges = Self::highlight_ranges(doc, view_offset, inner, theme, &text_annotations);
         let mut overlays = Vec::new();
 
-        overlays.push(Self::overlay_syntax_highlights(
-            doc,
-            view_offset.anchor,
-            inner.height,
-            &text_annotations,
-        ));
+        let text = doc.text().slice(..);
+        overlays.extend(
+            ranges
+                .iter()
+                .map(|range| {
+                    text_annotations.collect_overlay_highlights(
+                        text.byte_to_char(range.start as usize)
+                            ..text.byte_to_char(range.end as usize),
+                    )
+                })
+                .filter(|overlay| !overlay.is_empty()),
+        );
 
         if doc
             .language_config()
             .and_then(|config| config.rainbow_brackets)
             .unwrap_or(config.rainbow_brackets)
         {
-            if let Some(overlay) =
-                Self::doc_rainbow_highlights(doc, view_offset.anchor, inner.height, theme, &loader)
-            {
-                overlays.push(overlay);
-            }
+            Self::doc_rainbow_highlights(doc, &ranges, theme, &loader, &mut overlays);
         }
+        let syntax_highlighter = Self::doc_syntax_highlighter(doc, ranges, &loader);
 
         if let Some(overlay) =
             Self::doc_document_link_highlights(doc, view_offset.anchor, inner.height, theme)
@@ -368,38 +370,96 @@ impl EditorView {
         start..end
     }
 
-    /// Get the syntax highlighter for a document in a view represented by the first line
-    /// and column (`offset`) and the last line. This is done instead of using a view
-    /// directly to enable rendering syntax highlighted docs anywhere (eg. picker preview)
-    pub fn doc_syntax_highlighter<'editor>(
-        doc: &'editor Document,
-        anchor: usize,
-        height: u16,
-        loader: &'editor syntax::Loader,
-    ) -> Option<syntax::DisplayHighlighter<'editor>> {
-        let syntax = doc.syntax()?;
+    /// Keep ordinary viewports in one query. On very long physical lines use
+    /// formatter coordinates so tabs, wide graphemes and soft wraps select
+    /// the same bytes that the renderer displays.
+    pub(super) fn highlight_ranges(
+        doc: &Document,
+        offset: helix_view::view::ViewPosition,
+        area: Rect,
+        theme: &Theme,
+        annotations: &TextAnnotations,
+    ) -> Vec<ops::Range<u32>> {
+        const LONG_LINE: usize = 8192;
         let text = doc.text().slice(..);
-        let row = text.char_to_line(anchor.min(text.len_chars()));
-        let range = Self::viewport_byte_range(text, row, height);
-        let range = range.start as u32..range.end as u32;
-
-        let highlighter = syntax.display_highlighter(text, loader, range);
-        Some(highlighter)
+        let row = text.char_to_line(offset.anchor);
+        let visible = Self::viewport_byte_range(text, row, area.height);
+        if (doc.syntax().is_none() && !annotations.has_inline_or_overlay())
+            || area.width == 0
+            || area.height == 0
+        {
+            return Vec::new();
+        }
+        if visible.len() <= LONG_LINE {
+            return std::iter::once(visible.start as u32..visible.end as u32).collect();
+        }
+        let format = doc.text_format(area.width, Some(theme));
+        let mut ranges: Vec<ops::Range<u32>> = Vec::new();
+        for line in row..(row + area.height as usize).min(text.len_lines()) {
+            let mut start = text.line_to_byte(line);
+            let mut end = text.line_to_byte(line + 1);
+            if end - start > LONG_LINE && (format.soft_wrap || !annotations.has_inline_or_overlay())
+            {
+                let anchor = if line == row {
+                    offset.anchor
+                } else {
+                    text.line_to_char(line)
+                };
+                let top = if line == row {
+                    visual_offset_from_block(text, anchor, anchor, &format, annotations)
+                        .0
+                        .row
+                        + offset.vertical_offset
+                } else {
+                    0
+                };
+                let left = offset.horizontal_offset;
+                let right = left + area.width as usize;
+                let formatter =
+                    helix_core::doc_formatter::DocumentFormatter::new_at_visual_checkpoint(
+                        text,
+                        &format,
+                        annotations,
+                        anchor,
+                        Position::new(top, left),
+                    );
+                let mut chars = None;
+                for g in formatter {
+                    if g.line_idx != line
+                        || g.visual_pos.row >= top + area.height as usize
+                        || (!format.soft_wrap && g.visual_pos.col >= right)
+                    {
+                        break;
+                    }
+                    if g.visual_pos.row >= top && g.visual_pos.col + g.width() > left {
+                        let span = chars.get_or_insert(g.char_idx..g.char_idx);
+                        span.end = (g.char_idx + g.doc_chars().max(1)).min(text.len_chars());
+                    }
+                }
+                let Some(chars) = chars else { continue };
+                start = text.char_to_byte(chars.start);
+                end = text.char_to_byte(chars.end);
+            }
+            if let Some(prev) = ranges.last_mut().filter(|prev| prev.end == start as u32) {
+                prev.end = end as u32;
+            } else if start < end {
+                ranges.push(start as u32..end as u32);
+            }
+        }
+        ranges
     }
 
-    pub fn overlay_syntax_highlights(
-        doc: &Document,
-        anchor: usize,
-        height: u16,
-        text_annotations: &TextAnnotations,
-    ) -> OverlayHighlights {
-        let text = doc.text().slice(..);
-        let row = text.char_to_line(anchor.min(text.len_chars()));
-
-        let mut range = Self::viewport_byte_range(text, row, height);
-        range = text.byte_to_char(range.start)..text.byte_to_char(range.end);
-
-        text_annotations.collect_overlay_highlights(range)
+    pub(super) fn doc_syntax_highlighter<'a>(
+        doc: &'a Document,
+        ranges: Vec<ops::Range<u32>>,
+        loader: &'a syntax::Loader,
+    ) -> Option<syntax::DisplayHighlighter<'a>> {
+        let mut ranges = ranges.into_iter();
+        Some(
+            doc.syntax()?
+                .display_highlighter(doc.text().slice(..), loader, ranges.next()?)
+                .with_remaining_ranges(ranges),
+        )
     }
 
     pub fn doc_color_value_highlights(
@@ -422,21 +482,23 @@ impl EditorView {
         (!overlay.is_empty()).then_some(overlay)
     }
 
-    pub fn doc_rainbow_highlights(
+    pub(super) fn doc_rainbow_highlights(
         doc: &Document,
-        anchor: usize,
-        height: u16,
+        ranges: &[ops::Range<u32>],
         theme: &Theme,
         loader: &syntax::Loader,
-    ) -> Option<OverlayHighlights> {
-        let syntax = doc.syntax()?;
-        let text = doc.text().slice(..);
-        let row = text.char_to_line(anchor.min(text.len_chars()));
-        let visible_range = Self::viewport_byte_range(text, row, height);
-        // Tree-sitter emits enclosing scope captures even when their start is
-        // outside this range, so nesting colors need no scan of the prefix.
-        let range = visible_range.start as u32..visible_range.end as u32;
-        Some(syntax.rainbow_highlights(text, theme.rainbow_length(), loader, range))
+        overlays: &mut Vec<OverlayHighlights>,
+    ) {
+        if let Some(syntax) = doc.syntax() {
+            overlays.extend(ranges.iter().map(|range| {
+                syntax.rainbow_highlights(
+                    doc.text().slice(..),
+                    theme.rainbow_length(),
+                    loader,
+                    range.clone(),
+                )
+            }));
+        }
     }
 
     /// Get highlight spans for document diagnostics
@@ -1167,7 +1229,10 @@ impl EditorView {
                 CompleteAction::Selected { savepoint } => {
                     let (view, doc) = current!(editor);
                     let colors = restore_completion_preview(doc, view, &savepoint);
+                    let links =
+                        helix_view::handlers::lsp::DocumentLinksEvent(doc.id(), doc.version());
                     helix_event::send_blocking(&editor.handlers.document_colors, colors);
+                    helix_event::send_blocking(&editor.handlers.document_links, links);
                 }
             }
         }
@@ -1781,7 +1846,7 @@ fn canonicalize_key(key: &mut KeyEvent) {
     }
 }
 
-fn restore_completion_preview(
+pub(super) fn restore_completion_preview(
     doc: &mut Document,
     view: &mut View,
     savepoint: &helix_view::document::SavePoint,
@@ -1829,6 +1894,32 @@ mod color_value_tests {
             ..DocumentColorSwatches::default()
         });
         doc
+    }
+
+    #[test]
+    fn long_line_highlight_ranges_include_partial_wide_graphemes_on_each_row() {
+        let wide = "界".repeat(6000);
+        let mut doc = document_with_text(false, false, &format!("[\n\"{wide}\",\n\"{wide}\"\n]"));
+        let loader = helix_core::config::default_lang_loader();
+        doc.set_language_by_language_id("json", &loader).unwrap();
+        let text = doc.text().slice(..);
+        let offset = helix_view::view::ViewPosition {
+            anchor: text.line_to_char(1),
+            horizontal_offset: 4,
+            ..Default::default()
+        };
+        let actual = EditorView::highlight_ranges(
+            &doc,
+            offset,
+            Rect::new(0, 0, 3, 2),
+            &Theme::default(),
+            &TextAnnotations::default(),
+        );
+        let expected = [1, 2].map(|line| {
+            let start = text.line_to_byte(line) as u32;
+            start + 4..start + 10
+        });
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]

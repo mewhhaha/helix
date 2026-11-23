@@ -1698,6 +1698,7 @@ dependencies = [
 name = "helix-term"
 version = "25.7.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arc-swap",
  "crossterm",

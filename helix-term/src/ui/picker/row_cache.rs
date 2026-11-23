@@ -35,6 +35,10 @@ impl Default for RowCache {
 }
 
 impl RowCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub(super) fn prepare(&mut self, version: usize, theme: usize, paths: bool, changed: bool) {
         let context = RowContext {
             version,

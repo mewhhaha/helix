@@ -415,20 +415,36 @@ impl FormatterCache {
             return;
         }
         // Evict a line rather than shifting all checkpoints on every insertion.
-        if cache.count == MAX_CHECKPOINTS {
+        if cache.count >= MAX_CHECKPOINTS {
             let oldest = *cache
                 .lines
                 .iter()
+                .filter(|(_, line)| !line.checkpoints.is_empty())
                 .min_by_key(|(_, line)| line.used)
                 .unwrap()
                 .0;
-            let removed = cache.lines.remove(&oldest).unwrap();
-            cache.count -= removed.checkpoints.len();
+            if oldest == line_start {
+                // A single huge line may occupy the entire budget. Retain
+                // evenly spaced restart points instead of evicting its prefix.
+                let line = cache.lines.get_mut(&oldest).unwrap();
+                let old_len = line.checkpoints.len();
+                let mut keep = true;
+                line.checkpoints.retain(|_| {
+                    keep = !keep;
+                    keep
+                });
+                cache.count -= old_len - line.checkpoints.len();
+            } else {
+                let removed = cache.lines.remove(&oldest).unwrap();
+                cache.count -= removed.checkpoints.len();
+            }
         }
         let line = cache.lines.entry(line_start).or_default();
         line.used = used;
-        line.checkpoints
-            .insert(i.min(line.checkpoints.len()), checkpoint);
+        let i = line
+            .checkpoints
+            .partition_point(|p| p.char_pos < checkpoint.char_pos);
+        line.checkpoints.insert(i, checkpoint);
         cache.count += 1;
     }
 }
@@ -735,6 +751,35 @@ impl<'t> DocumentFormatter<'t> {
                 indent_level: p.rendered_indent,
                 includes_eof: p.exhausted,
             })
+    }
+
+    /// Once an unwrapped line is clipped, the renderer can discard its tail if
+    /// no annotations or pending decorations need those graphemes.
+    pub fn skip_plain_line_tail(&mut self, first_pending: usize) -> bool {
+        if self.text_fmt.soft_wrap || !self.annotations.is_empty() || self.exhausted {
+            return false;
+        }
+        let next_line = self.line_pos + 1;
+        let end = self.text.line_to_char(next_line);
+        let at_eof = next_line == self.text.len_lines();
+        if first_pending < end + usize::from(at_eof)
+            || end.saturating_sub(self.char_pos) < CHECKPOINT_INTERVAL
+        {
+            return false;
+        }
+        self.graphemes = self.text.graphemes_at(self.text.char_to_byte(end));
+        self.char_pos = end;
+        self.exhausted = at_eof;
+        if !at_eof {
+            self.line_pos = next_line;
+            self.visual_pos = Position::new(self.visual_pos.row + 1, 0);
+            self.previous_doc = (end, self.visual_pos.row);
+            self.physical_row_start = self.visual_pos.row;
+            self.physical_line_start = end;
+            self.rendered_indent = None;
+            self.next_checkpoint = end.saturating_add(CHECKPOINT_INTERVAL);
+        }
+        true
     }
 
     /// Skip to a previously traversed physical line's end, restoring supported

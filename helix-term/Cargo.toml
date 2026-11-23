@@ -71,6 +71,7 @@ log = { version = "0.4", features = ["std"] }
 # File picker
 nucleo.workspace = true
 ignore = "0.4"
+aho-corasick = "1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 grep-matcher = "0.1"

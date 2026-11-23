@@ -260,7 +260,6 @@ pub enum DiagnosticHighlightKind {
 pub struct DiagnosticSnapshot {
     pub counts: DiagnosticCounts,
     ranges: [Arc<Vec<std::ops::Range<usize>>>; 7],
-    max_end: usize,
 }
 
 #[cfg(test)]
@@ -563,7 +562,6 @@ impl Default for DiagnosticSnapshot {
         Self {
             counts: DiagnosticCounts::default(),
             ranges: std::array::from_fn(|_| empty.clone()),
-            max_end: 0,
         }
     }
 }
@@ -663,7 +661,9 @@ pub struct Document {
     pub(crate) modified_since_accessed: bool,
 
     pub(crate) diagnostics: Vec<Diagnostic>,
-    diagnostic_snapshot: DiagnosticSnapshot,
+    diagnostic_snapshot: OnceCell<DiagnosticSnapshot>,
+    diagnostic_counts: DiagnosticCounts,
+    diagnostic_max_end: usize,
     diagnostic_message_dimensions: Mutex<DiagnosticMessageDimensionsCache>,
     diagnostics_generation: u64,
     diagnostics_layout_generation: u64,
@@ -1307,7 +1307,9 @@ impl Document {
             changes,
             old_state,
             diagnostics: Vec::new(),
-            diagnostic_snapshot: DiagnosticSnapshot::default(),
+            diagnostic_snapshot: OnceCell::new(),
+            diagnostic_counts: DiagnosticCounts::default(),
+            diagnostic_max_end: 0,
             diagnostic_message_dimensions: Mutex::default(),
             diagnostics_generation: 0,
             diagnostics_layout_generation: 0,
@@ -2163,62 +2165,8 @@ impl Document {
 
         // Edits strictly after every diagnostic cannot change positions, lines or
         // ordering. Keep the shared snapshot and its generation in that case.
-        if !self.diagnostics.is_empty() && first_change <= self.diagnostic_snapshot.max_end {
-            // map diagnostics over changes too
-            changes.update_positions(self.diagnostics.iter_mut().map(|diagnostic| {
-                let assoc = if diagnostic.starts_at_word {
-                    Assoc::BeforeWord
-                } else {
-                    Assoc::After
-                };
-                (&mut diagnostic.range.start, assoc)
-            }));
-            changes.update_positions(self.diagnostics.iter_mut().filter_map(|diagnostic| {
-                if diagnostic.zero_width {
-                    // for zero width diagnostics treat the diagnostic as a point
-                    // rather than a range
-                    return None;
-                }
-                let assoc = if diagnostic.ends_at_word {
-                    Assoc::AfterWord
-                } else {
-                    Assoc::Before
-                };
-                Some((&mut diagnostic.range.end, assoc))
-            }));
-            let mut removed_diagnostic_start = usize::MAX;
-            self.diagnostics.retain_mut(|diagnostic| {
-                if diagnostic.zero_width {
-                    diagnostic.range.end = diagnostic.range.start
-                } else if diagnostic.range.start >= diagnostic.range.end {
-                    removed_diagnostic_start = removed_diagnostic_start.min(diagnostic.range.start);
-                    return false;
-                }
-                diagnostic.line = self.text.char_to_line(diagnostic.range.start);
-                true
-            });
-
-            let mut reordered = false;
-            for pair in self.diagnostics.windows(2) {
-                let (a, b) = (&pair[0], &pair[1]);
-                if (a.range, a.severity, &a.provider) > (b.range, b.severity, &b.provider) {
-                    reordered = true;
-                    removed_diagnostic_start =
-                        removed_diagnostic_start.min(a.range.start.min(b.range.start));
-                }
-            }
-            if reordered {
-                self.diagnostics.sort_by(|a, b| {
-                    (a.range, a.severity, &a.provider).cmp(&(b.range, b.severity, &b.provider))
-                });
-            }
-
-            if removed_diagnostic_start != usize::MAX {
-                self.formatter_cache
-                    .invalidate_annotations_from(self.text.slice(..), removed_diagnostic_start);
-            }
-
-            self.refresh_diagnostic_snapshot();
+        if !self.diagnostics.is_empty() && first_change <= self.diagnostic_max_end {
+            self.map_diagnostics(&old_doc, changes, first_change);
         }
 
         // Update the inlay hint annotations' positions, helping ensure they are displayed in the proper place
@@ -2965,7 +2913,8 @@ impl Document {
     }
 
     pub fn diagnostic_snapshot(&self) -> &DiagnosticSnapshot {
-        &self.diagnostic_snapshot
+        self.diagnostic_snapshot
+            .get_or_init(|| self.build_diagnostic_snapshot())
     }
 
     pub fn diagnostics_generation(&self) -> u64 {
@@ -2976,15 +2925,126 @@ impl Document {
         self.diagnostics_layout_generation
     }
 
-    fn refresh_diagnostic_snapshot(&mut self) {
-        use helix_core::diagnostic::{DiagnosticTag, Severity};
-        self.diagnostics_generation = self.diagnostics_generation.wrapping_add(1);
-        if self.diagnostics.is_empty()
-            && self.diagnostic_snapshot.counts == DiagnosticCounts::default()
+    fn map_diagnostics(&mut self, old_doc: &Rope, changes: &ChangeSet, first_change: usize) {
+        let trailing = match changes.changes().last() {
+            Some(helix_core::Operation::Retain(n)) => *n,
+            _ => 0,
+        };
+        let new_suffix = self.text.len_chars() - trailing;
+        let line_delta = self.text.len_lines() as isize - old_doc.len_lines() as isize;
+        if self
+            .diagnostics
+            .first()
+            .is_some_and(|d| d.range.start > old_doc.len_chars() - trailing)
         {
+            // All endpoints are strictly inside the final retain. Their order,
+            // affinities and relative line numbers are unchanged.
+            let char_delta = self.text.len_chars() as isize - old_doc.len_chars() as isize;
+            if char_delta != 0 || line_delta != 0 {
+                for diagnostic in &mut self.diagnostics {
+                    diagnostic.range.start =
+                        diagnostic.range.start.saturating_add_signed(char_delta);
+                    diagnostic.range.end = diagnostic.range.end.saturating_add_signed(char_delta);
+                    diagnostic.line = diagnostic.line.saturating_add_signed(line_delta);
+                }
+                self.diagnostic_max_end = self.diagnostic_max_end.saturating_add_signed(char_delta);
+                self.diagnostics_generation = self.diagnostics_generation.wrapping_add(1);
+                self.diagnostic_snapshot.take();
+            }
             return;
         }
-        let mut counts = DiagnosticCounts::default();
+        // map diagnostics over changes too
+        changes.update_positions(self.diagnostics.iter_mut().map(|diagnostic| {
+            let assoc = if diagnostic.starts_at_word {
+                Assoc::BeforeWord
+            } else {
+                Assoc::After
+            };
+            (&mut diagnostic.range.start, assoc)
+        }));
+        changes.update_positions(self.diagnostics.iter_mut().filter_map(|diagnostic| {
+            if diagnostic.zero_width {
+                // for zero width diagnostics treat the diagnostic as a point
+                // rather than a range
+                return None;
+            }
+            let assoc = if diagnostic.ends_at_word {
+                Assoc::AfterWord
+            } else {
+                Assoc::Before
+            };
+            Some((&mut diagnostic.range.end, assoc))
+        }));
+        self.diagnostic_max_end = 0;
+        let mut removed_diagnostic_start = usize::MAX;
+        self.diagnostics.retain_mut(|diagnostic| {
+            if diagnostic.zero_width {
+                diagnostic.range.end = diagnostic.range.start
+            } else if diagnostic.range.start >= diagnostic.range.end {
+                removed_diagnostic_start = removed_diagnostic_start.min(diagnostic.range.start);
+                return false;
+            }
+            if diagnostic.range.start > new_suffix {
+                diagnostic.line = diagnostic.line.saturating_add_signed(line_delta);
+            } else if diagnostic.range.start >= first_change {
+                diagnostic.line = self.text.char_to_line(diagnostic.range.start);
+            }
+            self.diagnostic_max_end = self.diagnostic_max_end.max(diagnostic.range.end);
+            true
+        });
+
+        let removed = removed_diagnostic_start != usize::MAX;
+        let mut reordered = false;
+        for pair in self.diagnostics.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if (a.range, a.severity, &a.provider) > (b.range, b.severity, &b.provider) {
+                reordered = true;
+                removed_diagnostic_start =
+                    removed_diagnostic_start.min(a.range.start.min(b.range.start));
+            }
+        }
+        if reordered {
+            self.diagnostics.sort_by(|a, b| {
+                (a.range, a.severity, &a.provider).cmp(&(b.range, b.severity, &b.provider))
+            });
+        }
+
+        if removed_diagnostic_start != usize::MAX {
+            self.formatter_cache
+                .invalidate_annotations_from(self.text.slice(..), removed_diagnostic_start);
+        }
+
+        if removed {
+            self.refresh_diagnostic_snapshot();
+        } else {
+            self.diagnostics_generation = self.diagnostics_generation.wrapping_add(1);
+            self.diagnostic_snapshot.take();
+        }
+    }
+
+    fn refresh_diagnostic_snapshot(&mut self) {
+        use helix_core::diagnostic::Severity;
+        self.diagnostics_generation = self.diagnostics_generation.wrapping_add(1);
+        self.diagnostic_snapshot.take();
+        self.diagnostic_counts = DiagnosticCounts::default();
+        self.diagnostic_max_end = 0;
+        for diagnostic in &self.diagnostics {
+            self.diagnostic_max_end = self.diagnostic_max_end.max(diagnostic.range.end);
+            match diagnostic.severity {
+                Some(Severity::Error) => self.diagnostic_counts.errors += 1,
+                Some(Severity::Warning) => self.diagnostic_counts.warnings += 1,
+                Some(Severity::Info) => self.diagnostic_counts.info += 1,
+                Some(Severity::Hint) | None => self.diagnostic_counts.hints += 1,
+            }
+        }
+    }
+
+    pub fn diagnostic_counts(&self) -> DiagnosticCounts {
+        self.diagnostic_counts
+    }
+
+    fn build_diagnostic_snapshot(&self) -> DiagnosticSnapshot {
+        use helix_core::diagnostic::{DiagnosticTag, Severity};
         let mut ranges: [Vec<std::ops::Range<usize>>; 7] = std::array::from_fn(|_| Vec::new());
         let push = |ranges: &mut Vec<std::ops::Range<usize>>, diagnostic: &Diagnostic| match ranges
             .last_mut()
@@ -2996,26 +3056,11 @@ impl Document {
         };
         for diagnostic in &self.diagnostics {
             let kind = match diagnostic.severity {
-                Some(Severity::Hint) => {
-                    counts.hints += 1;
-                    DiagnosticHighlightKind::Hint
-                }
-                Some(Severity::Info) => {
-                    counts.info += 1;
-                    DiagnosticHighlightKind::Info
-                }
-                Some(Severity::Warning) => {
-                    counts.warnings += 1;
-                    DiagnosticHighlightKind::Warning
-                }
-                Some(Severity::Error) => {
-                    counts.errors += 1;
-                    DiagnosticHighlightKind::Error
-                }
-                None => {
-                    counts.hints += 1;
-                    DiagnosticHighlightKind::Default
-                }
+                Some(Severity::Hint) => DiagnosticHighlightKind::Hint,
+                Some(Severity::Info) => DiagnosticHighlightKind::Info,
+                Some(Severity::Warning) => DiagnosticHighlightKind::Warning,
+                Some(Severity::Error) => DiagnosticHighlightKind::Error,
+                None => DiagnosticHighlightKind::Default,
             };
             if diagnostic.tags.is_empty()
                 || matches!(
@@ -3033,16 +3078,10 @@ impl Document {
                 push(&mut ranges[kind as usize], diagnostic);
             }
         }
-        self.diagnostic_snapshot = DiagnosticSnapshot {
-            counts,
+        DiagnosticSnapshot {
+            counts: self.diagnostic_counts,
             ranges: ranges.map(Arc::new),
-            max_end: self
-                .diagnostics
-                .iter()
-                .map(|d| d.range.end)
-                .max()
-                .unwrap_or(0),
-        };
+        }
     }
 
     pub fn replace_diagnostics(

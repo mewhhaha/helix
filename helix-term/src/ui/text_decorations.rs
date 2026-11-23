@@ -108,10 +108,12 @@ impl<'a> DecorationManager<'a> {
     }
 
     /// Whether skipping an invisible text tail preserves every pending callback.
-    pub fn can_skip_graphemes_until(&self, char_idx: usize) -> bool {
+    pub fn next_anchor(&self) -> usize {
         self.decorations
             .iter()
-            .all(|(_, anchor)| *anchor >= char_idx)
+            .map(|(_, anchor)| *anchor)
+            .min()
+            .unwrap_or(usize::MAX)
     }
 
     pub fn decorate_grapheme(&mut self, renderer: &mut TextRenderer, grapheme: &FormattedGrapheme) {

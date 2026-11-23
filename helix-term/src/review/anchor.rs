@@ -85,69 +85,118 @@ impl CommentAnchor {
         before || after
     }
 
-    /// On externally changed text even the saved offset can point at a copy.
-    /// Accept only a unique match. Include overlapping occurrences.
+    #[cfg(test)]
     pub fn locate(&self, text: RopeSlice) -> Option<Range<usize>> {
-        if self.range.start > self.range.end || self.quote.chars().count() > self.range.len() {
-            return None;
-        }
-        let string = text.to_string();
-        let mut offset = 0;
-        let mut found = None;
-        // Context and a short excerpt cannot disambiguate repetitive text.
-        // Bound candidate checks and total verification bytes per relocation.
-        let mut candidates = 4096usize;
-        let mut hash_budget = string.len().saturating_mul(2).max(64 * 1024);
-        while let Some(index) = string[offset..].find(&self.quote) {
-            candidates = candidates.checked_sub(1)?;
-            let byte = offset + index;
-            let start = text.byte_to_char(byte);
-            let end = start.checked_add(self.range.len())?;
-            let range = start..end;
-            if end <= text.len_chars() && self.context_matches(text, &range) {
-                if self.selection_hash.is_some() {
-                    hash_budget = hash_budget.checked_sub(text.slice(range.clone()).len_bytes())?;
-                }
-                if self.selection_matches(text, &range) {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(range);
-                }
-            }
-            let Some(ch) = string[byte..].chars().next() else {
-                break;
-            };
-            offset = byte + ch.len_utf8();
-        }
-        found
+        relocate(text, &[(0, self)]).ok()?.remove(&0)
     }
 }
 
-impl ReviewThread {
-    /// Offsets into the original file are authoritative only when the text
-    /// matches the immutable snapshot the reviewer actually saw.
-    pub fn locate(&self, text: RopeSlice, text_hash: &str) -> Option<Range<usize>> {
-        let original_hash = match self.anchor.side {
-            CommentSide::Current => Some(self.snapshot.content_hash.as_str()),
-            CommentSide::Base => self.snapshot.base_content_hash.as_deref(),
+/// Search all unresolved quotes on this side of a file in one pass. Only a
+/// unique match with the original context and selection hash can reattach.
+fn relocate(text: RopeSlice, anchors: &[(u64, &CommentAnchor)]) -> anyhow::Result<Locations> {
+    use aho_corasick::AhoCorasick;
+    struct Search {
+        found: Option<Range<usize>>,
+        candidates: usize,
+        hash_budget: usize,
+    }
+    let mut locations = Locations::new();
+    if anchors.is_empty() {
+        return Ok(locations);
+    }
+    let searcher = AhoCorasick::new(anchors.iter().map(|(_, a)| &a.quote))?;
+    let haystack = text.to_string();
+    let mut states: Vec<_> = anchors
+        .iter()
+        .map(|_| {
+            Some(Search {
+                found: None,
+                candidates: 4096,
+                hash_budget: haystack.len().saturating_mul(2).max(64 * 1024),
+            })
+        })
+        .collect();
+    let mut remaining = states.len();
+    for hit in searcher.find_overlapping_iter(&haystack) {
+        let i = hit.pattern().as_usize();
+        let Some(state) = &mut states[i] else {
+            continue;
         };
-        if original_hash == Some(text_hash) {
-            let range = &self.original_anchor.range;
-            if self.original_anchor.selection_matches(text, range) {
-                return Some(range.clone());
+        if !haystack.is_char_boundary(hit.start()) {
+            continue;
+        }
+        let anchor = anchors[i].1;
+        let start = text.byte_to_char(hit.start());
+        if state.candidates != 0 {
+            state.candidates -= 1;
+            let Some(end) = start
+                .checked_add(anchor.range.len())
+                .filter(|end| *end <= text.len_chars())
+            else {
+                continue;
+            };
+            let range = start..end;
+            if !anchor.context_matches(text, &range) {
+                continue;
+            }
+            let cost = if anchor.selection_hash.is_some() {
+                text.slice(range.clone()).len_bytes()
+            } else {
+                0
+            };
+            if let Some(budget) = state.hash_budget.checked_sub(cost) {
+                state.hash_budget = budget;
+                if !anchor.selection_matches(text, &range) {
+                    continue;
+                }
+                if state.found.is_none() {
+                    state.found = Some(range);
+                    continue;
+                }
             }
         }
-        if self.anchor_content_hash.as_deref() == Some(text_hash) {
-            return self
-                .original_anchor
-                .selection_matches(text, &self.anchor.range)
-                .then(|| self.anchor.range.clone());
+        states[i] = None;
+        remaining -= 1;
+        if remaining == 0 {
+            break;
         }
-        // The mapped range can shrink when the anchored code is deleted.
-        // Search using the immutable selection's original length and context.
-        self.original_anchor.locate(text)
     }
+    for ((id, _), state) in anchors.iter().zip(states) {
+        if let Some(range) = state.and_then(|s| s.found) {
+            locations.insert(*id, range);
+        }
+    }
+    Ok(locations)
+}
+
+pub type Locations = std::collections::HashMap<u64, Range<usize>>;
+
+pub fn locate_threads<'a>(
+    text: RopeSlice,
+    threads: impl IntoIterator<Item = &'a ReviewThread>,
+) -> anyhow::Result<Locations> {
+    let mut locations = Locations::new();
+    let mut unresolved = Vec::new();
+    let hash = std::cell::OnceCell::new();
+    for thread in threads {
+        let hash = hash.get_or_init(|| content_hash(text));
+        let original = &thread.original_anchor;
+        let original_hash = match thread.anchor.side {
+            CommentSide::Current => Some(thread.snapshot.content_hash.as_str()),
+            CommentSide::Base => thread.snapshot.base_content_hash.as_deref(),
+        };
+        if original_hash == Some(hash) && original.selection_matches(text, &original.range) {
+            locations.insert(thread.id, original.range.clone());
+        } else if thread.anchor_content_hash.as_deref() == Some(hash) {
+            if original.selection_matches(text, &thread.anchor.range) {
+                locations.insert(thread.id, thread.anchor.range.clone());
+            }
+        } else {
+            unresolved.push((thread.id, original));
+        }
+    }
+    locations.extend(relocate(text, &unresolved)?);
+    Ok(locations)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

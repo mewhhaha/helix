@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::watch;
 use tokio::{
     io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
@@ -352,7 +353,7 @@ pub struct Transport {
     shutdown_requested: AtomicBool,
     inject_tx: UnboundedSender<Payload>,
     /// Notified once the `exit` notification has been flushed to the server's stdin
-    shutdown_flushed: Arc<Notify>,
+    shutdown_flushed: watch::Sender<bool>,
 }
 
 impl Transport {
@@ -366,14 +367,14 @@ impl Transport {
     ) -> (
         UnboundedReceiver<(LanguageServerId, jsonrpc::Call)>,
         OutboundSender,
-        Arc<Notify>,
-        Arc<Notify>,
+        watch::Sender<bool>,
+        watch::Receiver<bool>,
     ) {
         let (client_tx, rx) = unbounded_channel();
         let (tx, client_rx) = unbounded_channel();
         let (inject_tx, inject_rx) = unbounded_channel();
-        let notify = Arc::new(Notify::new());
-        let shutdown_flushed = Arc::new(Notify::new());
+        let (initialize, initialized) = watch::channel(false);
+        let (shutdown_flushed, shutdown) = watch::channel(false);
 
         let transport = Self {
             id,
@@ -383,7 +384,7 @@ impl Transport {
             disconnect_notify: Notify::new(),
             shutdown_requested: AtomicBool::new(false),
             inject_tx,
-            shutdown_flushed: shutdown_flushed.clone(),
+            shutdown_flushed,
         };
 
         let transport = Arc::new(transport);
@@ -406,10 +407,10 @@ impl Transport {
             client_tx,
             client_rx,
             inject_rx,
-            notify.clone(),
+            initialized,
         ));
 
-        (rx, tx, notify, shutdown_flushed)
+        (rx, tx, initialize, shutdown)
     }
 
     async fn recv_server_message(
@@ -625,6 +626,7 @@ impl Transport {
         for (_, response) in requests {
             let _ = response.try_send(Err(Error::StreamClosed));
         }
+        self.shutdown_flushed.send_replace(true);
         self.disconnect_notify.notify_waiters();
         let _ = self.inject_tx.send(Payload::Disconnected);
     }
@@ -711,15 +713,10 @@ impl Transport {
         client_tx: UnboundedSender<(LanguageServerId, jsonrpc::Call)>,
         mut client_rx: UnboundedReceiver<Payload>,
         mut inject_rx: UnboundedReceiver<Payload>,
-        initialize_notify: Arc<Notify>,
+        mut initialized: watch::Receiver<bool>,
     ) {
         let mut pending_messages: Vec<Payload> = Vec::new();
         let mut is_pending = true;
-
-        // Pin outside the loop to avoid cancellation-safety issue:
-        // recreating `notified()` inside `select!` can lose the permit.
-        let notified = initialize_notify.notified();
-        tokio::pin!(notified);
 
         // Servers may ask the client questions during initialization. Their
         // responses must be sent immediately so initialization can complete.
@@ -775,7 +772,8 @@ impl Transport {
                         }
                     }
                 }
-                _ = &mut notified, if is_pending => {
+                ready = async { initialized.wait_for(|ready| *ready).await.is_ok() }, if is_pending => {
+                    if !ready { break; }
                     // server successfully initialized
                     is_pending = false;
 
@@ -838,7 +836,7 @@ impl Transport {
                                     // `exit` is the last thing a shutting-down client sends;
                                     // signal that it has reached the server's stdin.
                                     if is_exit_msg {
-                                        transport.shutdown_flushed.notify_one();
+                                        transport.shutdown_flushed.send_replace(true);
                                     }
                                 }
                                 Err(err) => {

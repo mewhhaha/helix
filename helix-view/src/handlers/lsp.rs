@@ -25,7 +25,7 @@ fn resource_target_exists(path: &Path) -> io::Result<bool> {
 }
 
 pub struct DocumentColorsEvent(pub DocumentId, pub i32);
-pub struct DocumentLinksEvent(pub DocumentId);
+pub struct DocumentLinksEvent(pub DocumentId, pub i32);
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SignatureHelpInvoked {

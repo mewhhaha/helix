@@ -34,7 +34,7 @@ use std::{path::Path, process::Stdio};
 use tokio::{
     io::{BufReader, BufWriter},
     process::{Child, Command},
-    sync::{mpsc::UnboundedReceiver, Notify, OnceCell},
+    sync::{mpsc::UnboundedReceiver, watch, OnceCell},
 };
 
 // Deleted text has no wire payload. Use Rope's indexed length metrics instead
@@ -157,10 +157,9 @@ pub struct Client {
     root_path: std::path::PathBuf,
     root_uri: Option<lsp::Url>,
     workspace_folders: Mutex<Vec<lsp::WorkspaceFolder>>,
-    initialize_notify: Arc<Notify>,
+    initialized: watch::Receiver<bool>,
     /// Notified by the transport once `exit` has been flushed to the server's stdin.
-    shutdown_flushed: Arc<Notify>,
-    /// workspace folders added while the server is still initializing
+    shutdown_flushed: watch::Receiver<bool>,
     req_timeout: u64,
 }
 
@@ -204,8 +203,13 @@ impl Client {
             return false;
         }
 
-        let Some(capabilities) = self.capabilities.get() else {
-            let client = Arc::clone(self);
+        let Some(capabilities) = self
+            .capabilities
+            .get()
+            .filter(|_| *self.initialized.borrow())
+        else {
+            let client = Arc::downgrade(self);
+            let mut initialized = self.initialized.clone();
             // initialization hasn't finished yet, deal with this new root later
             // TODO: In the edgecase that a **new root** is added
             // for an LSP that **doesn't support workspace_folders** before initaliation is finished
@@ -215,7 +219,12 @@ impl Client {
             // documents LSP client handle. It's doable but a pretty weird edgecase so let's
             // wait and see if anyone ever runs into it.
             tokio::spawn(async move {
-                client.initialize_notify.notified().await;
+                if initialized.wait_for(|ready| *ready).await.is_err() {
+                    return;
+                }
+                let Some(client) = client.upgrade() else {
+                    return;
+                };
                 if let Some(workspace_folders_caps) = client
                     .capabilities()
                     .workspace
@@ -264,9 +273,13 @@ impl Client {
         };
 
         // server supports workspace folders, let's add the new root to the list
-        self.workspace_folders
-            .lock()
-            .push(workspace_for_uri(root_uri.clone()));
+        {
+            let mut folders = self.workspace_folders.lock();
+            if folders.iter().any(|folder| folder.uri == root_uri) {
+                return;
+            }
+            folders.push(workspace_for_uri(root_uri.clone()));
+        }
         if Some(&OneOf::Left(false)) == change_notifications {
             // server specifically opted out of DidWorkspaceChange notifications
             // let's assume the server will request the workspace folders itself
@@ -313,7 +326,7 @@ impl Client {
     ) -> Result<(
         Self,
         UnboundedReceiver<(LanguageServerId, Call)>,
-        Arc<Notify>,
+        watch::Sender<bool>,
     )> {
         info!("Starting lsp {name:?} in root {root_path:?}");
         // Resolve path to the binary
@@ -358,7 +371,7 @@ impl Client {
             root_path,
             root_uri,
             workspace_folders: Mutex::new(workspace_folders),
-            initialize_notify: initialize_notify.clone(),
+            initialized: initialize_notify.subscribe(),
             shutdown_flushed,
         };
 
@@ -890,7 +903,7 @@ impl Client {
     /// (i.e. helix's *outbound* write completed — independent of how slow the server
     /// is, since it doesn't wait for any server response).
     pub async fn wait_shutdown_flushed(&self) {
-        self.shutdown_flushed.notified().await;
+        let _ = self.shutdown_flushed.clone().wait_for(|done| *done).await;
     }
 
     // -------------------------------------------------------------------------------------------

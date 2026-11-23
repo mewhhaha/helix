@@ -199,14 +199,14 @@ pub fn render_text(
             tail_checked_line = grapheme.line_idx;
             if let Some(end) = formatter.cached_line_end() {
                 let callback_end = end.char_idx + usize::from(end.includes_eof);
-                if decorations.can_skip_graphemes_until(callback_end)
-                    && formatter.skip_to_line_end()
-                {
+                if decorations.next_anchor() >= callback_end && formatter.skip_to_line_end() {
                     last_line_end = end.width;
                     if let Some(indent) = end.indent_level {
                         last_line_indent_level = indent;
                     }
                 }
+            } else if !renderer.draw_indent_guides || !is_in_indent_area {
+                formatter.skip_plain_line_tail(decorations.next_anchor());
             }
         }
     }

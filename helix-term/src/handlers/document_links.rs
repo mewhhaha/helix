@@ -1,4 +1,7 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use helix_core::syntax::config::LanguageServerFeature;
@@ -15,7 +18,7 @@ use crate::job;
 
 #[derive(Default)]
 pub(super) struct DocumentLinksHandler {
-    docs: HashSet<DocumentId>,
+    docs: HashMap<DocumentId, i32>,
 }
 
 const DOCUMENT_CHANGE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -24,8 +27,8 @@ impl helix_event::AsyncHook for DocumentLinksHandler {
     type Event = DocumentLinksEvent;
 
     fn handle_event(&mut self, event: Self::Event, _timeout: Option<Instant>) -> Option<Instant> {
-        let DocumentLinksEvent(doc_id) = event;
-        self.docs.insert(doc_id);
+        let DocumentLinksEvent(doc_id, version) = event;
+        self.docs.insert(doc_id, version);
         Some(Instant::now() + DOCUMENT_CHANGE_DEBOUNCE)
     }
 
@@ -33,8 +36,10 @@ impl helix_event::AsyncHook for DocumentLinksHandler {
         let docs = std::mem::take(&mut self.docs);
 
         job::dispatch_blocking(move |editor, _compositor| {
-            for doc in docs {
-                request_document_links(editor, doc);
+            for (doc, version) in docs {
+                if editor.document(doc).is_some_and(|d| d.version() == version) {
+                    request_document_links(editor, doc);
+                }
             }
         });
     }
@@ -42,10 +47,19 @@ impl helix_event::AsyncHook for DocumentLinksHandler {
 
 /// Request document links for a specific document and cache them for navigation.
 fn request_document_links(editor: &mut Editor, doc_id: DocumentId) {
+    if matches!(
+        editor.last_completion,
+        Some(helix_view::editor::CompleteAction::Selected { .. })
+    ) && helix_view::view!(editor).doc == doc_id
+    {
+        // The server has only seen the saved document. Restoration queues a fresh request.
+        return;
+    }
     let Some(doc) = editor.document_mut(doc_id) else {
         return;
     };
 
+    let version = doc.version();
     let cancel = doc.document_link_controller.restart();
 
     let mut seen_language_servers = HashSet::new();
@@ -104,14 +118,15 @@ fn request_document_links(editor: &mut Editor, doc_id: DocumentId) {
             }
         }
 
-        job::dispatch(move |editor, _| attach_document_links(editor, doc_id, all_links)).await;
+        job::dispatch(move |editor, _| {
+            if let Some(doc) = editor.document_mut(doc_id) {
+                if doc.version() == version && !cancel.is_canceled() {
+                    doc.set_document_links(all_links);
+                }
+            }
+        })
+        .await;
     });
-}
-
-fn attach_document_links(editor: &mut Editor, doc_id: DocumentId, links: Vec<DocumentLink>) {
-    if let Some(doc) = editor.documents.get_mut(&doc_id) {
-        doc.set_document_links(links);
-    }
 }
 
 pub(super) fn register_hooks(handlers: &Handlers) {
@@ -126,7 +141,10 @@ pub(super) fn register_hooks(handlers: &Handlers) {
 
         if !event.ghost_transaction {
             event.doc.document_link_controller.cancel();
-            helix_event::send_blocking(&tx, DocumentLinksEvent(event.doc.id()));
+            helix_event::send_blocking(
+                &tx,
+                DocumentLinksEvent(event.doc.id(), event.doc.version()),
+            );
         }
 
         Ok(())

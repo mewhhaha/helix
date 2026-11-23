@@ -7,7 +7,6 @@ use imara_diff::Algorithm;
 use parking_lot::{RwLock, RwLockReadGuard};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 
 use crate::diff::worker::DiffWorker;
 
@@ -24,16 +23,10 @@ pub fn diff_hunks(base: &Rope, current: &Rope) -> Option<Vec<Hunk>> {
     Some(diff.hunks().collect())
 }
 
-/// A rendering lock passed to the differ the prevents redraws from occurring
-struct RenderLock {
-    pub lock: RenderLockGuard,
-    pub timeout: Option<Instant>,
-}
-
 struct Event {
     text: Rope,
     is_base: bool,
-    render_lock: Option<RenderLock>,
+    render_lock: Option<RenderLockGuard>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -63,8 +56,6 @@ impl DiffHandle {
         let worker = DiffWorker {
             channel: receiver,
             diff: diff.clone(),
-            diff_finished_notify: Arc::default(),
-            diff_alloc: imara_diff::Diff::default(),
         };
         let handle = tokio::spawn(worker.run(diff_base, doc));
         let differ = DiffHandle {
@@ -97,13 +88,7 @@ impl DiffHandle {
     /// This function is only intended to be called from within the rendering loop
     /// if called from elsewhere it may fail to acquire the render lock and panic
     pub fn update_document(&self, doc: Rope, block: bool) -> bool {
-        let lock = helix_event::lock_frame();
-        let timeout = if block {
-            None
-        } else {
-            Some(Instant::now() + tokio::time::Duration::from_millis(SYNC_DIFF_TIMEOUT))
-        };
-        self.update_document_impl(doc, self.inverted, Some(RenderLock { lock, timeout }))
+        self.update_document_impl(doc, self.inverted, block.then(helix_event::lock_frame))
     }
 
     /// Updates the base text of the diff. Returns if the update was successful.
@@ -115,7 +100,7 @@ impl DiffHandle {
         &self,
         text: Rope,
         is_base: bool,
-        render_lock: Option<RenderLock>,
+        render_lock: Option<RenderLockGuard>,
     ) -> bool {
         let event = Event {
             text,
@@ -129,8 +114,6 @@ impl DiffHandle {
 /// synchronous debounce value should be low
 /// so we can update synchronously most of the time
 const DIFF_DEBOUNCE_TIME_SYNC: u64 = 1;
-/// maximum time that rendering should be blocked until the diff finishes
-const SYNC_DIFF_TIMEOUT: u64 = 12;
 const DIFF_DEBOUNCE_TIME_ASYNC: u64 = 96;
 const ALGORITHM: Algorithm = Algorithm::Histogram;
 const MAX_DIFF_LINES: usize = 64 * u16::MAX as usize;

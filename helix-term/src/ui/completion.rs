@@ -218,7 +218,13 @@ impl Completion {
                     if let Some(CompleteAction::Selected { savepoint }) =
                         editor.last_completion.take()
                     {
-                        doc.restore(view, &savepoint, false);
+                        let colors =
+                            super::editor::restore_completion_preview(doc, view, &savepoint);
+                        helix_event::send_blocking(&editor.handlers.document_colors, colors);
+                        helix_event::send_blocking(
+                            &editor.handlers.document_links,
+                            helix_view::handlers::lsp::DocumentLinksEvent(doc.id(), doc.version()),
+                        );
                     }
 
                     let item = item.unwrap();

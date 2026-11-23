@@ -29,6 +29,11 @@ async fn read_frame_with_limits(
     max_message: usize,
 ) -> io::Result<bool> {
     content.clear();
+    // Keep ordinary frames reusable without retaining an exceptionally large reply.
+    if content.capacity() > 1024 * 1024 {
+        *content = Vec::new();
+    }
+    let mut saw_header = false;
     let mut header_bytes = 0;
     let mut content_length = None;
     loop {
@@ -57,9 +62,14 @@ async fn read_frame_with_limits(
         }
         header_bytes += read;
         if header == "\r\n" || header == "\n" {
-            break;
+            if saw_header {
+                break;
+            }
+            continue;
         }
         if let Some((name, value)) = header.trim().split_once(':') {
+            saw_header |= name.eq_ignore_ascii_case("Content-Type")
+                || name.eq_ignore_ascii_case("Content-Length");
             if name.eq_ignore_ascii_case("Content-Length") {
                 let length = value.trim().parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid content length")
@@ -100,7 +110,7 @@ mod tests {
 
     #[tokio::test]
     async fn fragmented_frames_preserve_boundaries_and_tolerate_startup_noise() {
-        let input = b"starting server\ncontent-length: 2\r\nX-Trace: ignored\r\n\r\n{}Content-Length: 4\r\n\r\nnull";
+        let input = b"\nstarting server\n\r\ncontent-length: 2\r\nX-Trace: ignored\r\n\r\n{}Content-Length: 4\r\n\r\nnull";
         let mut reader = BufReader::with_capacity(3, input.as_slice());
         let mut header = String::new();
         let mut content = Vec::new();
@@ -140,6 +150,7 @@ mod tests {
     async fn header_limit_covers_unterminated_lines_and_the_entire_header_block() {
         for input in [
             "x".repeat(MAX_HEADER_BYTES + 1),
+            "\n".repeat(MAX_HEADER_BYTES + 1),
             "X-Extra: value\r\n".repeat(MAX_HEADER_BYTES),
         ] {
             let mut header = String::new();

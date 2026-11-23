@@ -962,7 +962,7 @@ fn start_client(
         // next up, notify<initialized>
         _client.notify::<lsp::notification::Initialized>(lsp::InitializedParams {});
 
-        initialize_notify.notify_one();
+        initialize_notify.send_replace(true);
     });
 
     Ok(NewClient(client, incoming))

@@ -72,6 +72,14 @@ impl helix_event::AsyncHook for DocumentColorsHandler {
 }
 
 fn request_document_colors(editor: &mut Editor, doc_id: DocumentId) {
+    if matches!(
+        editor.last_completion,
+        Some(helix_view::editor::CompleteAction::Selected { .. })
+    ) && helix_view::view!(editor).doc == doc_id
+    {
+        // The server has only seen the saved document. Restoration queues a fresh request.
+        return;
+    }
     if !document_colors_enabled(&editor.config().lsp) {
         return;
     }

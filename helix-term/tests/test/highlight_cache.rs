@@ -79,6 +79,31 @@ file-types = ["css"]
         let mut display = syntax.display_highlighter(text.slice(..), &loader, full.clone());
         display.seek_to(text.char_to_byte(100) as u32);
     }
+    // A horizontally scrolled viewport may have gaps between visible regions.
+    // Seek directly into injected text in each region, keeping enclosing scopes.
+    let mut regions = [5, 80, 180]
+        .map(|line| {
+            let start = text.line_to_byte(line) as u32 + 19;
+            start..start + 12
+        })
+        .into_iter();
+    let visible = regions.clone();
+    let mut sparse = syntax
+        .display_highlighter(text.slice(..), &loader, regions.next().unwrap())
+        .with_remaining_ranges(regions.collect::<Vec<_>>().into_iter());
+    let mut full_reference = syntax.highlighter(text.slice(..), &loader, full.clone());
+    for region in visible {
+        for byte in region {
+            while full_reference.next_event_offset() <= byte {
+                full_reference.advance();
+            }
+            assert_eq!(
+                sparse.seek_to(byte),
+                full_reference.active_highlights().collect::<Vec<_>>(),
+                "sparse byte={byte}"
+            );
+        }
+    }
     compare(&syntax, &text, &loader);
     let start = text.line_to_byte(40) as u32;
     let end = text.line_to_byte(230) as u32;

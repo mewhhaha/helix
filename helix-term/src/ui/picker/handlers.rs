@@ -367,7 +367,10 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> AsyncHook for DynamicQu
             if !change.matches_picker(&picker.version) {
                 return;
             }
-            picker.matcher.restart(false);
+            picker.row_cache.clear();
+            // Retire the snapshot as well as its row keys. A render while the
+            // new matcher is running must not cache a retired item again.
+            picker.matcher.restart(true);
             let injector = picker.injector();
             let get_options =
                 (callback)(&change.query, editor, picker.editor_data.clone(), &injector);

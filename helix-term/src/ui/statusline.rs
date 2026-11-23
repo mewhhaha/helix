@@ -216,7 +216,7 @@ where
     F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
 {
     use helix_core::diagnostic::Severity;
-    let (hints, info, warnings, errors) = context.doc.diagnostic_snapshot().counts.as_tuple();
+    let (hints, info, warnings, errors) = context.doc.diagnostic_counts().as_tuple();
 
     for sev in &context.editor.config().statusline.diagnostics {
         match sev {

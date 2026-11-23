@@ -119,7 +119,8 @@ enum Source<'a> {
 }
 
 /// Syntax highlights that can seek across invisible text in a warm viewport.
-/// Boundaries are recorded during normal traversal, without scanning ahead.
+/// The first traversal records visited boundaries. Extending a partial cache
+/// reads ahead geometrically to amortize forward scrolling.
 /// Large or short ranges retain the ordinary streaming behavior.
 pub struct DisplayHighlighter<'a> {
     syntax: &'a Syntax,
@@ -129,6 +130,8 @@ pub struct DisplayHighlighter<'a> {
     scopes: Option<Arc<Vec<String>>>,
     source: Source<'a>,
     active: Vec<Highlight>,
+    remaining: std::vec::IntoIter<Range<u32>>,
+    read_ahead: Option<u32>,
 }
 
 impl<'a> DisplayHighlighter<'a> {
@@ -163,7 +166,15 @@ impl<'a> DisplayHighlighter<'a> {
             scopes,
             source: highlighter,
             active: Vec::new(),
+            remaining: Vec::new().into_iter(),
+            read_ahead: None,
         }
+    }
+
+    /// Additional disjoint visible ranges, ordered by document position.
+    pub fn with_remaining_ranges(mut self, remaining: std::vec::IntoIter<Range<u32>>) -> Self {
+        self.remaining = remaining;
+        self
     }
 
     pub fn next_event_offset(&self) -> u32 {
@@ -174,16 +185,35 @@ impl<'a> DisplayHighlighter<'a> {
                 .map_or(boundaries.covered_until, |&(offset, _)| offset),
             Source::Streaming { highlighter, .. } => highlighter.next_event_offset(),
         }
+        .min(
+            self.remaining
+                .as_slice()
+                .first()
+                .map_or(u32::MAX, |r| r.start),
+        )
     }
 
     /// Restore the complete active highlight stack at a monotonically increasing
     /// byte position, including overlapping captures and language injections.
     pub fn seek_to(&mut self, byte: u32) -> &[Highlight] {
+        let passed = self
+            .remaining
+            .as_slice()
+            .partition_point(|range| range.start <= byte);
+        if passed != 0 {
+            let range = self.remaining.nth(passed - 1).unwrap();
+            let mut next = Self::new(self.syntax, self.text, self.loader, range);
+            next.remaining = std::mem::take(&mut self.remaining);
+            *self = next;
+        }
         if matches!(&self.source, Source::Cached { boundaries, .. }
             if boundaries.covered_until != u32::MAX && byte >= boundaries.covered_until)
         {
             // Replaying from the original range preserves tree/query context.
-            // Record only the prefix reached by this viewport, never its tail.
+            // Amortize repeated forward seeks. Use a relative distance for
+            // viewports that start far into the document.
+            let distance = byte.saturating_sub(self.range.start).max(MIN_RANGE_BYTES);
+            self.read_ahead = Some(byte.saturating_add(distance).min(self.range.end));
             self.source = Source::Streaming {
                 highlighter: self
                     .syntax
@@ -232,6 +262,17 @@ impl Drop for DisplayHighlighter<'_> {
             recorder,
         } = &mut self.source
         {
+            if let Some(limit) = self.read_ahead {
+                while recorder.is_some() && highlighter.next_event_offset() < limit {
+                    let offset = highlighter.next_event_offset();
+                    highlighter.advance();
+                    self.active.clear();
+                    self.active.extend(highlighter.active_highlights());
+                    if !recorder.as_mut().unwrap().record(offset, &self.active) {
+                        *recorder = None;
+                    }
+                }
+            }
             if let (Some(recorder), Some(scopes)) = (recorder.take(), &self.scopes) {
                 let boundaries = Arc::new((*recorder).finish(highlighter.next_event_offset()));
                 self.syntax.display_cache.lock().insert(Entry {

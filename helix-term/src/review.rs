@@ -380,43 +380,56 @@ fn list(args: &Arguments) -> Result<Value> {
     let (text, encoding) = source_text(args)?;
     struct Base {
         text: Rope,
-        hash: String,
         hunks: std::cell::OnceCell<Option<Vec<helix_vcs::Hunk>>>,
     }
-    let mut bases = BTreeMap::new();
-    let mut current_hash = None;
-    let mut threads = Vec::new();
-    for thread in &store.data().threads {
-        if selected.as_ref().is_some_and(|id| *id != thread.review_id) {
-            continue;
+    let selected_threads: Vec<_> = store
+        .data()
+        .threads
+        .iter()
+        .filter(|t| selected.as_ref().is_none_or(|id| *id == t.review_id))
+        .collect();
+    let mut locations = anchor::locate_threads(
+        text.slice(..),
+        selected_threads
+            .iter()
+            .copied()
+            .filter(|t| t.anchor.side == CommentSide::Current),
+    )?;
+    let mut by_base = BTreeMap::new();
+    for &thread in &selected_threads {
+        if thread.anchor.side == CommentSide::Base {
+            by_base
+                .entry(&thread.review_id)
+                .or_insert_with(Vec::new)
+                .push(thread);
         }
-        let review = store.session(&thread.review_id).unwrap();
+    }
+    let mut bases = BTreeMap::new();
+    for (id, threads) in by_base {
+        if let Ok(base) = base_text(args, store.session(id).unwrap(), encoding) {
+            locations.extend(anchor::locate_threads(base.slice(..), threads)?);
+            bases.insert(
+                id,
+                Base {
+                    text: base,
+                    hunks: Default::default(),
+                },
+            );
+        }
+    }
+    let mut threads = Vec::new();
+    for thread in selected_threads {
         let base = if thread.anchor.side == CommentSide::Base {
-            bases
-                .entry(&review.id)
-                .or_insert_with(|| {
-                    let text = base_text(args, review, encoding).ok()?;
-                    Some(Base {
-                        hash: content_hash(text.slice(..)),
-                        text,
-                        hunks: Default::default(),
-                    })
-                })
-                .as_ref()
+            bases.get(&thread.review_id)
         } else {
             None
         };
         let selected_text = match thread.anchor.side {
-            CommentSide::Current => Some((
-                &text,
-                current_hash
-                    .get_or_insert_with(|| content_hash(text.slice(..)))
-                    .as_str(),
-            )),
-            CommentSide::Base => base.map(|base| (&base.text, base.hash.as_str())),
+            CommentSide::Current => Some(&text),
+            CommentSide::Base => base.map(|b| &b.text),
         };
-        let located = selected_text.and_then(|(text, hash)| thread.locate(text.slice(..), hash));
-        let location = located.as_ref().zip(selected_text).map(|(range, (text, _))| {
+        let located = locations.remove(&thread.id);
+        let location = located.as_ref().zip(selected_text).map(|(range, text)| {
             let start_line = text.char_to_line(range.start);
             let end_pos = range.end.saturating_sub(usize::from(!range.is_empty()));
             let end_line = text.char_to_line(end_pos);

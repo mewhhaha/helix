@@ -17,7 +17,7 @@ fn channels() -> (
         disconnect_notify: Notify::new(),
         shutdown_requested: AtomicBool::new(false),
         inject_tx,
-        shutdown_flushed: Arc::default(),
+        shutdown_flushed: watch::channel(false).0,
     });
     let sender = OutboundSender::new(
         tx,
@@ -32,7 +32,7 @@ struct MockServer {
     transport: Arc<Transport>,
     sender: OutboundSender,
     reader: BufReader<tokio::io::DuplexStream>,
-    initialize: Arc<Notify>,
+    initialize: watch::Sender<bool>,
     writer: tokio::task::JoinHandle<()>,
     receiver: tokio::task::JoinHandle<()>,
     _messages: UnboundedReceiver<(LanguageServerId, jsonrpc::Call)>,
@@ -44,9 +44,9 @@ impl MockServer {
         let (client, server) = tokio::io::duplex(capacity);
         let (reader, writer) = tokio::io::split(client);
         let (client_tx, messages) = unbounded_channel();
-        let initialize = Arc::new(Notify::new());
+        let initialize = watch::channel(false).0;
         if initialized {
-            initialize.notify_one();
+            initialize.send_replace(true);
         }
         let receiver = tokio::spawn(Transport::recv(
             transport.clone(),
@@ -59,7 +59,7 @@ impl MockServer {
             client_tx,
             rx,
             inject_rx,
-            initialize.clone(),
+            initialize.subscribe(),
         ));
         Self {
             transport,
@@ -419,7 +419,7 @@ async fn cancellation_releases_requests_waiting_for_initialization() {
     marker(&server.sender, 98);
     assert_marker(server.next().await, 98);
     drop(request);
-    server.initialize.notify_one();
+    server.initialize.send_replace(true);
     marker(&server.sender, 99);
     assert_marker(server.next().await, 99);
     assert!(server.transport.pending_requests.lock().is_empty());
@@ -613,10 +613,14 @@ async fn fire_and_forget_shutdown_is_not_pruned_as_a_canceled_request() {
     assert!(
         matches!(server.next().await, ServerMessage::Call(jsonrpc::Call::Notification(message)) if message.method == "exit")
     );
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        server.transport.shutdown_flushed.notified(),
-    )
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = server
+            .transport
+            .shutdown_flushed
+            .subscribe()
+            .wait_for(|done| *done)
+            .await;
+    })
     .await
     .unwrap();
     assert!(server.transport.pending_requests.lock().is_empty());
@@ -629,7 +633,7 @@ async fn replies_are_sent_while_client_requests_wait_for_initialization() {
     let (client_tx, _client_rx) = unbounded_channel();
     let (server_tx, server_rx) = unbounded_channel();
     let (inject_tx, inject_rx) = unbounded_channel();
-    let initialize_notify = Arc::new(Notify::new());
+    let initialize_notify = watch::channel(false).0;
     let transport = Arc::new(Transport {
         id: LanguageServerId::default(),
         name: "test-server".into(),
@@ -638,7 +642,7 @@ async fn replies_are_sent_while_client_requests_wait_for_initialization() {
         disconnect_notify: Notify::new(),
         shutdown_requested: AtomicBool::new(false),
         inject_tx,
-        shutdown_flushed: Arc::new(Notify::new()),
+        shutdown_flushed: watch::channel(false).0,
     });
     let send = tokio::spawn(Transport::send(
         transport,
@@ -646,7 +650,7 @@ async fn replies_are_sent_while_client_requests_wait_for_initialization() {
         client_tx,
         server_rx,
         inject_rx,
-        initialize_notify.clone(),
+        initialize_notify.subscribe(),
     ));
 
     for (id, method) in [(0, "initialize"), (1, "textDocument/hover")] {
@@ -693,7 +697,7 @@ async fn replies_are_sent_while_client_requests_wait_for_initialization() {
     .unwrap();
     assert_eq!(second, ServerMessage::Output(response));
 
-    initialize_notify.notify_one();
+    initialize_notify.send_replace(true);
     let third = tokio::time::timeout(
         Duration::from_secs(1),
         Transport::recv_server_message(&mut reader, &mut buffer, &mut content, "test-server"),

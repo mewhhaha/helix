@@ -3,9 +3,21 @@ use tokio::task::JoinHandle;
 
 use crate::diff::{DiffHandle, Hunk};
 
-use super::{spawn_diff_notification, RenderLock};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::Notify;
+use std::time::Duration;
+
+#[tokio::test]
+async fn ordinary_edits_can_render_while_an_update_is_queued() {
+    let (channel, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let differ = DiffHandle {
+        channel,
+        diff: Default::default(),
+        inverted: false,
+    };
+    assert!(differ.update_document(Rope::from_str("edit"), false));
+    assert!(receiver.recv().await.unwrap().render_lock.is_none());
+    assert!(differ.update_document(Rope::from_str("blocking edit"), true));
+    assert!(receiver.recv().await.unwrap().render_lock.is_some());
+}
 
 #[tokio::test]
 async fn new_diff_requests_redraw_on_initial_publication() {
@@ -21,62 +33,6 @@ async fn new_diff_requests_redraw_on_initial_publication() {
     tokio::time::timeout(Duration::from_secs(1), helix_event::redraw_requested())
         .await
         .expect("the first published diff must repaint without another input event");
-}
-
-#[tokio::test]
-async fn async_redraw_observes_completion_before_task_starts() {
-    let notify = Arc::new(Notify::new());
-    let task = spawn_diff_notification(None, notify.clone());
-    notify.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(1), task)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn blocking_render_lock_observes_completion_before_task_starts() {
-    let lock = Box::leak(Box::new(parking_lot::RwLock::new(())));
-    let notify = Arc::new(Notify::new());
-    let task = spawn_diff_notification(
-        Some(RenderLock {
-            lock: lock.read(),
-            timeout: None,
-        }),
-        notify.clone(),
-    );
-    notify.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(1), task)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(lock.try_write().is_some());
-}
-
-#[tokio::test]
-async fn timed_out_render_lock_still_waits_for_diff_completion() {
-    let lock = Box::leak(Box::new(parking_lot::RwLock::new(())));
-    let notify = Arc::new(Notify::new());
-    let task = spawn_diff_notification(
-        Some(RenderLock {
-            lock: lock.read(),
-            timeout: Some(tokio::time::Instant::now()),
-        }),
-        notify.clone(),
-    );
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while lock.try_write().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!task.is_finished());
-    notify.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(1), task)
-        .await
-        .unwrap()
-        .unwrap();
 }
 
 #[tokio::test]

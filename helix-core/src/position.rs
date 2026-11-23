@@ -360,10 +360,25 @@ pub fn visual_offset_from_anchor(
     annotations: &TextAnnotations,
     max_rows: usize,
 ) -> Result<(Position, usize), VisualOffsetError> {
+    if !text_fmt.soft_wrap && annotations.is_empty() && pos <= text.len_chars() {
+        let anchor_line = text.char_to_line(anchor.min(text.len_chars()));
+        let target_line = text.char_to_line(pos);
+        let row = target_line
+            .checked_sub(anchor_line)
+            .ok_or(VisualOffsetError::PosBeforeAnchorRow)?;
+        if row > max_rows {
+            return Err(VisualOffsetError::PosAfterMaxRow);
+        }
+        if row < max_rows {
+            let (mut position, _) = visual_offset_from_block(text, pos, pos, text_fmt, annotations);
+            position.row = row;
+            return Ok((position, text.line_to_char(anchor_line)));
+        }
+    }
     if pos >= anchor
         && pos <= text.len_chars()
         && text.char_to_line(pos) == text.char_to_line(anchor.min(text.len_chars()))
-        && !annotations.has_line_annotations()
+        && annotations.can_checkpoint()
     {
         let target_formatter =
             DocumentFormatter::new_at_prev_checkpoint(text, text_fmt, annotations, pos);
@@ -396,6 +411,8 @@ pub fn visual_offset_from_anchor(
         return Err(VisualOffsetError::PosBeforeAnchorRow);
     }
 
+    let target_line = text.char_to_line(pos.min(text.len_chars()));
+    let mut checked_line = None;
     while let Some(grapheme) = formatter.next() {
         last_pos = grapheme.visual_pos;
 
@@ -424,6 +441,29 @@ pub fn visual_offset_from_anchor(
             // Compare relative rows so usize::MAX can request an unbounded scan.
             if grapheme.visual_pos.row.saturating_sub(anchor_line) >= max_rows {
                 return Err(VisualOffsetError::PosAfterMaxRow);
+            }
+            if !text_fmt.soft_wrap && checked_line != Some(grapheme.line_idx) {
+                checked_line = Some(grapheme.line_idx);
+                if grapheme.line_idx == target_line
+                    && grapheme.char_idx == text.line_to_char(target_line)
+                    && !annotations.has_inline_or_overlay()
+                    && annotations.can_checkpoint()
+                    && pos <= text.len_chars()
+                {
+                    let (position, _) =
+                        visual_offset_from_block(text, pos, pos, text_fmt, annotations);
+                    return Ok((
+                        Position::new(last_pos.row - anchor_line, position.col),
+                        block_start,
+                    ));
+                }
+                if grapheme.line_idx < target_line
+                    && grapheme.raw != crate::graphemes::Grapheme::Newline
+                {
+                    // Line annotations may reserve extra rows at the newline.
+                    // Restoring the endpoint accounts for those rows too.
+                    formatter.skip_to_line_end();
+                }
             }
         }
     }
