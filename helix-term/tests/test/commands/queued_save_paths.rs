@@ -4,7 +4,7 @@ use helix_core::Transaction;
 use helix_term::application::Application;
 use helix_view::{document::DocumentSavedEvent, editor::EditorEvent, DocumentId};
 
-use super::helpers::AppBuilder;
+use super::helpers::{assert_status_not_error, test_key_sequences, AppBuilder};
 
 fn replace_text(app: &mut Application, doc_id: DocumentId, content: &str) {
     let view_id = app.editor.get_synced_view_id(doc_id);
@@ -81,5 +81,53 @@ async fn queued_saves_keep_their_baseline_when_the_first_save_assigns_a_path() -
         let errors = app.close().await;
         assert!(errors.is_empty(), "{errors:?}");
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn write_quit_adopts_save_as_path_in_surviving_split() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = helix_stdx::path::canonicalize(dir.path());
+    let original = root.join("old.rs");
+    let destination = root.join("new.rs");
+    fs::write(&original, "// original\n")?;
+    let mut app = AppBuilder::new().with_file(&original, None).build()?;
+    let doc_id = app.editor.tree.get(app.editor.tree.focus).doc;
+    let write_quit = format!(":wq '{}'<ret>", destination.display());
+
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":sp<ret>A first<esc>"),
+                Some(&|app| {
+                    assert_eq!(app.editor.tree.views().count(), 2);
+                    assert!(app.editor.tree.views().all(|(view, _)| view.doc == doc_id));
+                }),
+            ),
+            (
+                Some(&write_quit),
+                Some(&|app| {
+                    assert_status_not_error(&app.editor);
+                    assert_eq!(app.editor.tree.views().count(), 1);
+                    assert_eq!(app.editor.tree.get(app.editor.tree.focus).doc, doc_id);
+                    let doc = app.editor.document(doc_id).unwrap();
+                    assert_eq!(doc.path(), Some(destination.as_path()));
+                    assert!(!doc.is_modified());
+                }),
+            ),
+            (
+                Some("A second<esc>:w<ret>"),
+                Some(&|app| assert_status_not_error(&app.editor)),
+            ),
+        ],
+        false,
+    )
+    .await?;
+    assert_eq!(
+        fs::read_to_string(&destination)?,
+        "// original first second\n"
+    );
+    assert_eq!(fs::read_to_string(&original)?, "// original\n");
     Ok(())
 }

@@ -2,7 +2,7 @@ use crate::{
     annotations::diagnostics::{DiagnosticFilter, InlineDiagnosticsConfig},
     clipboard::ClipboardProvider,
     document::{
-        DocumentColorSwatches, DocumentOpenError, DocumentSavedEventFuture,
+        DocumentColorSwatches, DocumentOpenError, DocumentSavedEvent, DocumentSavedEventFuture,
         DocumentSavedEventResult, Mode, SavePoint,
     },
     events::{DocumentDidClose, DocumentDidOpen, DocumentFocusLost},
@@ -821,9 +821,22 @@ pub struct CursorSmearConfig {
     pub enabled: bool,
     /// Corner animation duration in milliseconds, clamped to 16..=1000 when used.
     pub duration: u64,
+    /// Target animation frame rate in Hz, clamped to 30..=240 when used.
+    #[serde(default = "CursorSmearConfig::default_frame_rate")]
+    pub frame_rate: u16,
     /// Maximum corner travel in column widths, clamped to 1..=256 when used.
     /// Longer jumps animate with a shorter deformation near the destination.
     pub max_distance: u16,
+}
+
+impl CursorSmearConfig {
+    const fn default_frame_rate() -> u16 {
+        60
+    }
+
+    pub fn frame_rate(&self) -> u16 {
+        self.frame_rate.clamp(30, 240)
+    }
 }
 
 impl Default for CursorSmearConfig {
@@ -831,6 +844,7 @@ impl Default for CursorSmearConfig {
         Self {
             enabled: false,
             duration: 120,
+            frame_rate: Self::default_frame_rate(),
             max_distance: 40,
         }
     }
@@ -1373,103 +1387,6 @@ impl<'a> IntoIterator for &'a mut Diagnostics {
     fn into_iter(self) -> Self::IntoIter {
         self.counts.set(None);
         self.entries.iter_mut()
-    }
-}
-
-#[cfg(test)]
-mod cursor_smear_config_tests {
-    use super::*;
-
-    #[test]
-    fn existing_and_partial_cursor_configs_roundtrip_without_enabling_a_default_trail() {
-        #[derive(Serialize, Deserialize)]
-        struct FileConfig {
-            editor: Config,
-        }
-
-        let existing: FileConfig =
-            toml::from_str("[editor]\nscrolloff = 7\n[editor.cursor-shape]\ninsert = 'bar'\n")
-                .unwrap();
-        assert!(!existing.editor.cursor_smear.enabled);
-        assert_eq!(
-            existing.editor.cursor_shape.from_mode(Mode::Insert),
-            CursorKind::Bar
-        );
-
-        let partial: FileConfig = toml::from_str(
-            "[editor]\nscrolloff = 7\n[editor.cursor-smear]\nenabled = true\nduration = 180\n",
-        )
-        .unwrap();
-        assert!(partial.editor.cursor_smear.enabled);
-        assert_eq!(partial.editor.cursor_smear.duration, 180);
-        assert_eq!(partial.editor.cursor_smear.max_distance, 40);
-        let serialized = toml::to_string(&partial).unwrap();
-        let restored: FileConfig = toml::from_str(&serialized).unwrap();
-        assert_eq!(restored.editor, partial.editor);
-        assert!(
-            toml::from_str::<FileConfig>("[editor.cursor-smear]\nenabled = true\nduraton = 180\n")
-                .is_err(),
-            "unknown animation options must not silently enable defaults"
-        );
-    }
-}
-
-#[cfg(test)]
-mod workspace_diagnostic_count_tests {
-    use super::*;
-
-    fn entry(severity: Option<lsp::DiagnosticSeverity>) -> (lsp::Diagnostic, DiagnosticProvider) {
-        (
-            lsp::Diagnostic {
-                severity,
-                ..lsp::Diagnostic::default()
-            },
-            DiagnosticProvider::Lsp {
-                server_id: LanguageServerId::default(),
-                identifier: None,
-            },
-        )
-    }
-
-    #[test]
-    fn cached_workspace_counts_invalidate_on_all_map_mutations() {
-        let mut diagnostics = Diagnostics::new();
-        let first = Uri::from(PathBuf::from("/diagnostics/first"));
-        let second = Uri::from(PathBuf::from("/diagnostics/second"));
-        diagnostics.entry(first.clone()).or_default().extend([
-            entry(None),
-            entry(Some(lsp::DiagnosticSeverity::INFORMATION)),
-            entry(Some(lsp::DiagnosticSeverity::ERROR)),
-        ]);
-        diagnostics.insert(
-            second.clone(),
-            vec![entry(Some(lsp::DiagnosticSeverity::WARNING))],
-        );
-        assert_eq!(diagnostics.counts().as_tuple(), (1, 1, 1, 1));
-        assert!(diagnostics.counts.get().is_some());
-        assert_eq!(diagnostics.counts().as_tuple(), (1, 1, 1, 1));
-        assert_eq!(diagnostics.clone().into_iter().count(), 2);
-
-        diagnostics.get_mut(&first).unwrap().clear();
-        assert!(diagnostics.counts.get().is_none());
-        assert_eq!(diagnostics.counts().as_tuple(), (0, 0, 1, 0));
-        diagnostics
-            .values_mut()
-            .for_each(|entries| entries.push(entry(None)));
-        assert_eq!(diagnostics.counts().as_tuple(), (2, 0, 1, 0));
-        for (_, entries) in &mut diagnostics {
-            entries.retain(|(diagnostic, _)| diagnostic.severity.is_some());
-        }
-        assert_eq!(diagnostics.counts().as_tuple(), (0, 0, 1, 0));
-        diagnostics.retain(|uri, _| uri != &second);
-        assert_eq!(diagnostics.counts().as_tuple(), (0, 0, 0, 0));
-        diagnostics.insert(first, vec![entry(Some(lsp::DiagnosticSeverity::ERROR))]);
-        assert_eq!(diagnostics.counts().errors, 1);
-        diagnostics.clear();
-        assert_eq!(
-            diagnostics.counts(),
-            crate::document::DiagnosticCounts::default()
-        );
     }
 }
 
@@ -2891,6 +2808,26 @@ impl Editor {
         }
     }
 
+    /// Adopt a completed write's revision and destination together. A buffer
+    /// that was closed while the write was in flight has no state to update.
+    pub fn complete_document_save(&mut self, event: &DocumentSavedEvent) -> bool {
+        let Some(doc) = self.document_mut(event.doc_id) else {
+            log::warn!(
+                "received document saved event for non-existent doc id: {}",
+                event.doc_id
+            );
+            return false;
+        };
+        log::debug!(
+            "document {:?} saved with revision {}",
+            doc.path(),
+            event.revision
+        );
+        doc.set_last_saved_revision(event.revision, event.save_time);
+        self.set_doc_path_after_save(event.doc_id, &event.path);
+        true
+    }
+
     pub async fn flush_writes(&mut self) -> anyhow::Result<()> {
         while self.write_count > 0 {
             if let Some(save_event) = self.save_queue.next().await {
@@ -2904,8 +2841,7 @@ impl Editor {
                     }
                 };
 
-                let doc = doc_mut!(self, &save_event.doc_id);
-                doc.set_last_saved_revision(save_event.revision, save_event.save_time);
+                self.complete_document_save(&save_event);
             }
         }
 
@@ -3218,5 +3154,110 @@ mod vcs_loading_tests {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cursor_smear_config_tests {
+    use super::*;
+
+    #[test]
+    fn existing_and_partial_cursor_configs_roundtrip_without_enabling_a_default_trail() {
+        #[derive(Serialize, Deserialize)]
+        struct FileConfig {
+            editor: Config,
+        }
+
+        let existing: FileConfig =
+            toml::from_str("[editor]\nscrolloff = 7\n[editor.cursor-shape]\ninsert = 'bar'\n")
+                .unwrap();
+        assert!(!existing.editor.cursor_smear.enabled);
+        assert_eq!(existing.editor.cursor_smear.frame_rate(), 60);
+        assert_eq!(
+            existing.editor.cursor_shape.from_mode(Mode::Insert),
+            CursorKind::Bar
+        );
+
+        let partial: FileConfig = toml::from_str(
+            "[editor]\nscrolloff = 7\n[editor.cursor-smear]\nenabled = true\nduration = 180\n",
+        )
+        .unwrap();
+        assert!(partial.editor.cursor_smear.enabled);
+        assert_eq!(partial.editor.cursor_smear.duration, 180);
+        assert_eq!(partial.editor.cursor_smear.max_distance, 40);
+        assert_eq!(partial.editor.cursor_smear.frame_rate, 60);
+        let fast: CursorSmearConfig = toml::from_str("frame-rate = 144").unwrap();
+        assert_eq!(fast.frame_rate(), 144);
+        assert_eq!(
+            toml::from_str::<CursorSmearConfig>(&toml::to_string(&fast).unwrap()).unwrap(),
+            fast
+        );
+        let serialized = toml::to_string(&partial).unwrap();
+        let restored: FileConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored.editor, partial.editor);
+        assert!(
+            toml::from_str::<FileConfig>("[editor.cursor-smear]\nenabled = true\nduraton = 180\n")
+                .is_err(),
+            "unknown animation options must not silently enable defaults"
+        );
+    }
+}
+
+#[cfg(test)]
+mod workspace_diagnostic_count_tests {
+    use super::*;
+
+    fn entry(severity: Option<lsp::DiagnosticSeverity>) -> (lsp::Diagnostic, DiagnosticProvider) {
+        (
+            lsp::Diagnostic {
+                severity,
+                ..lsp::Diagnostic::default()
+            },
+            DiagnosticProvider::Lsp {
+                server_id: LanguageServerId::default(),
+                identifier: None,
+            },
+        )
+    }
+
+    #[test]
+    fn cached_workspace_counts_invalidate_on_all_map_mutations() {
+        let mut diagnostics = Diagnostics::new();
+        let first = Uri::from(PathBuf::from("/diagnostics/first"));
+        let second = Uri::from(PathBuf::from("/diagnostics/second"));
+        diagnostics.entry(first.clone()).or_default().extend([
+            entry(None),
+            entry(Some(lsp::DiagnosticSeverity::INFORMATION)),
+            entry(Some(lsp::DiagnosticSeverity::ERROR)),
+        ]);
+        diagnostics.insert(
+            second.clone(),
+            vec![entry(Some(lsp::DiagnosticSeverity::WARNING))],
+        );
+        assert_eq!(diagnostics.counts().as_tuple(), (1, 1, 1, 1));
+        assert!(diagnostics.counts.get().is_some());
+        assert_eq!(diagnostics.counts().as_tuple(), (1, 1, 1, 1));
+        assert_eq!(diagnostics.clone().into_iter().count(), 2);
+
+        diagnostics.get_mut(&first).unwrap().clear();
+        assert!(diagnostics.counts.get().is_none());
+        assert_eq!(diagnostics.counts().as_tuple(), (0, 0, 1, 0));
+        diagnostics
+            .values_mut()
+            .for_each(|entries| entries.push(entry(None)));
+        assert_eq!(diagnostics.counts().as_tuple(), (2, 0, 1, 0));
+        for (_, entries) in &mut diagnostics {
+            entries.retain(|(diagnostic, _)| diagnostic.severity.is_some());
+        }
+        assert_eq!(diagnostics.counts().as_tuple(), (0, 0, 1, 0));
+        diagnostics.retain(|uri, _| uri != &second);
+        assert_eq!(diagnostics.counts().as_tuple(), (0, 0, 0, 0));
+        diagnostics.insert(first, vec![entry(Some(lsp::DiagnosticSeverity::ERROR))]);
+        assert_eq!(diagnostics.counts().errors, 1);
+        diagnostics.clear();
+        assert_eq!(
+            diagnostics.counts(),
+            crate::document::DiagnosticCounts::default()
+        );
     }
 }

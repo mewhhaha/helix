@@ -12,6 +12,7 @@ use helix_view::{
 };
 use tui::backend::{
     CellSize, CursorAnimation, CursorAnimationFrame, CursorImage, MAX_CURSOR_ANIMATION_BYTES,
+    MAX_CURSOR_ANIMATION_FRAMES,
 };
 
 const MAX_FRAME_PIXELS: usize = 256 * 1024;
@@ -49,6 +50,7 @@ fn center(quad: Quad) -> Point {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Settings {
     duration: Duration,
+    frame_rate: u16,
     max_distance: u16,
 }
 
@@ -56,6 +58,7 @@ impl From<&CursorSmearConfig> for Settings {
     fn from(config: &CursorSmearConfig) -> Self {
         Self {
             duration: Duration::from_millis(config.duration.clamp(16, 1000)),
+            frame_rate: config.frame_rate(),
             max_distance: config.max_distance.clamp(1, 256),
         }
     }
@@ -237,8 +240,8 @@ impl<I: Eq> CursorGraphics<I> {
         changed
     }
 
-    /// Prepare a finite 60 Hz clip. Full decoded canvases, rather than just
-    /// transmitted rectangles, count against the terminal's storage budget.
+    /// Sample the remaining motion at the configured rate. Each frame costs
+    /// a full decoded canvas in the terminal, including transparent pixels.
     pub(crate) fn animation_clip(&mut self, color: Color, now: Instant) -> Option<CursorAnimation> {
         let animation = self
             .animation
@@ -253,26 +256,21 @@ impl<I: Eq> CursorGraphics<I> {
             .as_nanos()
             .div_ceil(1_000_000)
             .max(1) as u32;
-        let steps = (duration_ms * 60).div_ceil(1000).max(1);
-        let count = steps as usize + 1;
-        let max_pixels = (MAX_CURSOR_ANIMATION_BYTES / 4 / count).min(MAX_FRAME_PIXELS);
         let last = self.last.as_ref()?;
-        let bounds = last.bounds;
         let size = last.cell_size;
-        let from = bounded_source_with_limit(
-            animation.corners(now),
-            animation.to,
-            f64::INFINITY,
-            bounds,
-            size,
-            max_pixels,
-        );
-        let canvas = raster_bounds(from.into_iter().chain(animation.to), bounds, size)?;
-        if canvas.pixels() > max_pixels {
-            // A cursor this large cannot fit a clip. Show its static destination.
+        let from = animation.corners(now);
+        // update() already bounded this trail for an individual frame. Keep
+        // that geometry and share the clip's budget among full-sized canvases.
+        let canvas = raster_bounds(from.into_iter().chain(animation.to), last.bounds, size)?;
+        let requested_steps = (duration_ms * u32::from(last.settings.frame_rate)).div_ceil(1000);
+        let count = (requested_steps as usize + 1)
+            .min(MAX_CURSOR_ANIMATION_FRAMES)
+            .min(MAX_CURSOR_ANIMATION_BYTES / 4 / canvas.pixels());
+        if count < 2 {
             self.animation = None;
             return None;
         }
+        let steps = (count - 1) as u32;
         let animation = Animation {
             from,
             started: now,
@@ -327,13 +325,10 @@ impl<I: Eq> CursorGraphics<I> {
     pub(crate) fn frame(&mut self, color: Color, now: Instant) -> Option<CursorImage<'_>> {
         let color = color_rgb(color)?;
         let last = self.last.as_ref()?;
-        let active = self.is_active(now);
+        self.animation = self.animation.filter(|animation| animation.is_active(now));
         let mut corners = self
             .animation
             .map_or(last.target, |animation| animation.corners(now));
-        if !active {
-            self.animation = None;
-        }
         let mut polygon = Polygon::from(corners);
         let initial_bounds = polygon.raster_bounds(last.bounds, last.cell_size);
         let raster = if initial_bounds.is_none_or(|bounds| bounds.pixels() > MAX_FRAME_PIXELS) {
@@ -469,17 +464,6 @@ fn paint_row(
 }
 
 fn bounded_source(from: Quad, target: Quad, maximum: f64, bounds: Rect, size: CellSize) -> Quad {
-    bounded_source_with_limit(from, target, maximum, bounds, size, MAX_FRAME_PIXELS)
-}
-
-fn bounded_source_with_limit(
-    from: Quad,
-    target: Quad,
-    maximum: f64,
-    bounds: Rect,
-    size: CellSize,
-    max_pixels: usize,
-) -> Quad {
     let displacement = from
         .iter()
         .zip(target)
@@ -493,7 +477,7 @@ fn bounded_source_with_limit(
     let source = |scale| std::array::from_fn(|index| target[index].lerp(from[index], scale));
     let fits = |from: Quad| {
         raster_bounds(from.into_iter().chain(target), bounds, size)
-            .is_some_and(|raster| raster.pixels() <= max_pixels)
+            .is_some_and(|raster| raster.pixels() <= MAX_FRAME_PIXELS)
     };
     let limited = if scale == 1.0 { from } else { source(scale) };
     if fits(limited) {
@@ -834,6 +818,84 @@ mod tests {
         let corners = graphics.animation.unwrap().corners(retargeted);
         update(&mut graphics, Position::new(3, 4), retargeted);
         assert_eq!(graphics.animation.unwrap().from, corners);
+    }
+
+    #[test]
+    fn clips_sample_at_the_requested_rate_until_a_terminal_limit_is_reached() {
+        let now = Instant::now();
+        for (frame_rate, duration, expected_frames) in [
+            (60, 250, 16),
+            (120, 250, 31),
+            (144, 250, 37),
+            (240, 1000, MAX_CURSOR_ANIMATION_FRAMES),
+        ] {
+            let config = CursorSmearConfig {
+                frame_rate,
+                duration,
+                ..config()
+            };
+            let mut graphics = CursorGraphics::default();
+            for col in [1, 5] {
+                graphics.update(
+                    Some(Position::new(1, col)),
+                    Rect::new(0, 0, 20, 10),
+                    0,
+                    &config,
+                    CELL,
+                    CursorKind::Block,
+                    1,
+                    now,
+                );
+            }
+            let clip = graphics.animation_clip(Color::White, now).unwrap();
+            assert_eq!(clip.frames.len(), expected_frames);
+            let (settled, moving) = clip.frames.split_last().unwrap();
+            let elapsed: u32 = moving.iter().map(|frame| frame.gap_ms).sum();
+            assert_eq!(u64::from(elapsed), duration);
+            assert_eq!(
+                (settled.x, settled.y, settled.width, settled.height),
+                (40, 0, 10, 20)
+            );
+            assert!(settled.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        }
+    }
+
+    #[test]
+    fn long_jump_at_144_hz_keeps_the_entire_trail_in_the_clip_budget() {
+        let now = Instant::now();
+        let mut graphics = CursorGraphics::default();
+        let config = CursorSmearConfig {
+            frame_rate: 144,
+            ..config()
+        };
+        for position in [Position::new(1, 1), Position::new(13, 31)] {
+            graphics.update(
+                Some(position),
+                Rect::new(0, 0, 80, 40),
+                0,
+                &config,
+                CELL,
+                CursorKind::Block,
+                1,
+                now,
+            );
+        }
+        let clip = graphics.animation_clip(Color::White, now).unwrap();
+        assert_eq!(clip.position, Position::new(1, 1));
+        assert_eq!((clip.width, clip.height), (310, 260));
+        let bytes_per_frame = clip.width as usize * clip.height as usize * 4;
+        assert_eq!(
+            clip.frames.len(),
+            MAX_CURSOR_ANIMATION_BYTES / bytes_per_frame
+        );
+        // 120 ms at 144 Hz would use 19 canvases, including the settled frame.
+        assert!((2..19).contains(&clip.frames.len()));
+        let settled = clip.frames.last().unwrap();
+        assert_eq!(
+            (settled.x, settled.y, settled.width, settled.height),
+            (300, 240, 10, 20)
+        );
+        assert!(settled.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
     }
 
     #[test]
@@ -1351,16 +1413,19 @@ mod tests {
         assert_eq!(color_rgb(Color::Reset), None);
         let low = Settings::from(&CursorSmearConfig {
             duration: 0,
+            frame_rate: 0,
             max_distance: 0,
             ..config()
         });
         let high = Settings::from(&CursorSmearConfig {
             duration: u64::MAX,
+            frame_rate: u16::MAX,
             max_distance: u16::MAX,
             ..config()
         });
         assert_eq!(low.duration, Duration::from_millis(16));
         assert_eq!(high.duration, Duration::from_millis(1000));
         assert_eq!((low.max_distance, high.max_distance), (1, 256));
+        assert_eq!((low.frame_rate, high.frame_rate), (30, 240));
     }
 }

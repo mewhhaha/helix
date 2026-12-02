@@ -774,6 +774,86 @@ impl DocumentColorSwatches {
     }
 }
 
+/// Track surviving color ranges through a history batch. The document-change
+/// hook receives the combined changeset and remaps these survivors from their
+/// original positions, which still belong to the pre-batch rope.
+struct HistoryColorRanges {
+    swatches: Vec<(usize, std::ops::Range<usize>)>,
+    values: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+#[derive(Default)]
+struct DiagnosticChanges {
+    changed: bool,
+    removed: bool,
+    annotation_start: Option<usize>,
+}
+
+impl HistoryColorRanges {
+    fn new(colors: &DocumentColorSwatches) -> Self {
+        Self {
+            swatches: colors.swatch_ranges.iter().cloned().enumerate().collect(),
+            values: colors
+                .color_ranges
+                .iter()
+                .map(|(_, range)| range.clone())
+                .enumerate()
+                .collect(),
+        }
+    }
+
+    fn map(&mut self, changes: &ChangeSet) {
+        for ranges in [&mut self.swatches, &mut self.values] {
+            let mut edits = changes.changes_iter().peekable();
+            ranges.retain(|(_, range)| {
+                while edits.peek().is_some_and(|(from, to, _)| {
+                    *to < range.start || (*to == range.start && from != to)
+                }) {
+                    edits.next();
+                }
+                !edits.peek().is_some_and(|(from, to, _)| {
+                    if from == to {
+                        range.start <= *from && *from <= range.end
+                    } else {
+                        *from < range.end && range.start < *to
+                    }
+                })
+            });
+            changes.update_positions(ranges.iter_mut().flat_map(|(_, range)| {
+                [
+                    (&mut range.start, Assoc::After),
+                    (&mut range.end, Assoc::Before),
+                ]
+            }));
+        }
+    }
+
+    fn retain_survivors(&self, colors: &mut DocumentColorSwatches) {
+        fn retain<T>(entries: &mut Vec<T>, ranges: &[(usize, std::ops::Range<usize>)]) {
+            let mut survivors = ranges.iter().map(|(index, _)| *index).peekable();
+            let mut index = 0;
+            entries.retain(|_| {
+                let keep = survivors.next_if_eq(&index).is_some();
+                index += 1;
+                keep
+            });
+        }
+
+        if self.swatches.len() < colors.swatch_ranges.len() {
+            retain(&mut colors.swatch_ranges, &self.swatches);
+            retain(&mut colors.color_swatches, &self.swatches);
+            retain(&mut colors.color_swatches_padding, &self.swatches);
+            retain(&mut colors.colors, &self.swatches);
+            retain(&mut colors.swatch_rgba, &self.swatches);
+            colors.layout_keys = None;
+        }
+        if self.values.len() < colors.color_ranges.len() {
+            retain(Arc::make_mut(&mut colors.color_ranges), &self.values);
+            retain(&mut colors.range_rgba, &self.values);
+        }
+    }
+}
+
 /// Convert normalized RGBA to terminal RGB, blending over a known RGB background.
 pub fn composite_rgba([r, g, b, alpha]: [f32; 4], background: Option<Color>) -> (u8, u8, u8) {
     let rgb = match background {
@@ -1284,6 +1364,85 @@ pub async fn to_writer<'a, W: tokio::io::AsyncWriteExt + Unpin + ?Sized>(
     Ok(())
 }
 
+async fn replace_file_atomically(
+    path: &Path,
+    write: impl AsyncFnOnce(&mut tokio::fs::File) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let path = path.to_owned();
+    let parent = path.parent().expect("save paths are absolute").to_owned();
+    let (file, temporary) = tokio::task::spawn_blocking(move || {
+        tempfile::NamedTempFile::new_in(parent).map(tempfile::NamedTempFile::into_parts)
+    })
+    .await??;
+    let mut file = tokio::fs::File::from_std(file);
+    write(&mut file).await?;
+    file.flush().await?;
+    let file = file.into_std().await;
+    tokio::task::spawn_blocking(move || {
+        copy_metadata(&path, &temporary)?;
+        file.sync_all()?;
+        drop(file);
+        temporary.persist(path).map_err(|error| error.error)
+    })
+    .await??;
+    Ok(())
+}
+
+async fn write_file_in_place(
+    path: &Path,
+    encoding: (&'static Encoding, bool),
+    text: &Rope,
+    backup: bool,
+) -> anyhow::Result<()> {
+    use tokio::fs;
+
+    let backup = if backup {
+        let path = path.to_owned();
+        Some(
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let backup = tempfile::Builder::new()
+                    .suffix(".bck")
+                    .make_in(path.parent().expect("save paths are absolute"), |backup| {
+                        std::fs::copy(&path, backup)
+                    })?;
+                Ok(backup.into_temp_path())
+            })
+            .await??,
+        )
+    } else {
+        None
+    };
+
+    let result = async {
+        let mut dst = fs::File::create(path).await?;
+        to_writer(&mut dst, encoding, text).await?;
+        match dst.sync_all().await {
+            Ok(()) => (),
+            // Some filesystems (such as SMB on macOS) and special files cannot fsync.
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => (),
+            #[allow(unreachable_patterns)]
+            #[cfg(unix)]
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => (),
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Some(backup) = backup.filter(|_| result.is_err()) {
+        if let Err(error) = fs::copy(&backup, path).await {
+            log::error!("Failed to restore backup on write failure: {error}");
+            match backup.keep() {
+                Ok(path) => log::error!("Backup retained at {}", path.display()),
+                Err(error) => log::error!("Failed to keep backup: {error}"),
+            }
+        }
+    }
+    result
+}
+
 fn take_with<T, F>(mut_ref: &mut T, f: F)
 where
     T: Default,
@@ -1716,109 +1875,46 @@ impl Document {
                 ));
             }
 
-            // Assume it is a hardlink to prevent data loss if the metadata cant be read (e.g. on certain Windows configurations)
-            let is_hardlink = helix_stdx::faccess::hardlink_count(&write_path).unwrap_or(2) > 1;
-            let is_symlink = match tokio::fs::symlink_metadata(&write_path).await {
-                Ok(meta) => meta.is_symlink(),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            let metadata = match fs::symlink_metadata(&write_path).await {
+                Ok(metadata) => Some(metadata),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                 Err(err) => return Err(err.into()),
             };
-            let must_copy = is_hardlink || is_symlink;
-            let backup = if path.exists() && atomic_save {
-                let path_ = write_path.clone();
-                // hacks: we use tempfile to handle the complex task of creating
-                // non clobbered temporary path for us we don't want
-                // the whole automatically delete path on drop thing
-                // since the path doesn't exist yet, we just want
-                // the path
-                tokio::task::spawn_blocking(move || -> Option<PathBuf> {
-                    let mut builder = tempfile::Builder::new();
-                    builder.prefix(path_.file_name()?).suffix(".bck");
-
-                    let backup_path = if must_copy {
-                        builder
-                            .make_in(path_.parent()?, |backup| std::fs::copy(&path_, backup))
-                            .ok()?
-                            .into_temp_path()
-                    } else {
-                        builder
-                            .make_in(path_.parent()?, |backup| std::fs::rename(&path_, backup))
-                            .ok()?
-                            .into_temp_path()
-                    };
-
-                    backup_path.keep().ok()
-                })
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            };
-
-            let write_result: anyhow::Result<_> = async {
-                let mut dst = tokio::fs::File::create(&write_path).await?;
-                to_writer(&mut dst, encoding_with_bom_info, &text).await?;
-                // Ignore ENOTSUP/EOPNOTSUPP (Operation not supported) errors from sync_all()
-                // This is known to occur on SMB filesystems on macOS where fsync is not supported
-                match dst.sync_all().await {
-                    Ok(_) => (),
-                    Err(err) if err.kind() == io::ErrorKind::Unsupported => (),
-                    // Some extra OS errors are thrown on macOS for example if fsync is not
-                    // available for this filesystem. NOTE: on macOS, ENOTSUP and EOPNOTSUPP are
-                    // not the same code, so we need to suppress the unreachable_patterns lint on
-                    // Unix generally.
-                    #[allow(unreachable_patterns)]
-                    #[cfg(unix)]
-                    Err(err)
-                        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => {
-                    }
-                    Err(err) => return Err(err.into()),
+            let regular_file = metadata.as_ref().is_some_and(std::fs::Metadata::is_file);
+            let replace = atomic_save && regular_file && {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.nlink() == 1)
                 }
-                Ok(())
+                #[cfg(not(unix))]
+                {
+                    helix_stdx::faccess::hardlink_count(&write_path).is_ok_and(|count| count == 1)
+                }
+            };
+            if replace {
+                replace_file_atomically(&write_path, async |dst| {
+                    to_writer(dst, encoding_with_bom_info, &text).await
+                })
+                .await?;
+            } else {
+                // Preserve inode identity for hard links and follow any remaining
+                // symlink in place. Avoid reading special files to make backups.
+                let backup = atomic_save
+                    && (regular_file
+                        || (metadata.is_some_and(|metadata| metadata.is_symlink())
+                            && fs::metadata(&write_path)
+                                .await
+                                .is_ok_and(|target| target.is_file())));
+                write_file_in_place(&write_path, encoding_with_bom_info, &text, backup).await?;
             }
-            .await;
 
             let save_time = match fs::metadata(&write_path).await {
                 Ok(metadata) => metadata.modified().map_or(SystemTime::now(), |mtime| mtime),
                 Err(_) => SystemTime::now(),
             };
-
-            if let Some(backup) = backup {
-                if must_copy {
-                    let mut delete = true;
-                    if write_result.is_err() {
-                        // Restore backup
-                        let _ = tokio::fs::copy(&backup, &write_path).await.map_err(|e| {
-                            delete = false;
-                            log::error!("Failed to restore backup on write failure: {e}")
-                        });
-                    }
-
-                    if delete {
-                        // Delete backup
-                        let _ = tokio::fs::remove_file(backup)
-                            .await
-                            .map_err(|e| log::error!("Failed to remove backup file on write: {e}"));
-                    }
-                } else if write_result.is_err() {
-                    // restore backup
-                    let _ = tokio::fs::rename(&backup, &write_path)
-                        .await
-                        .map_err(|e| log::error!("Failed to restore backup on write failure: {e}"));
-                } else {
-                    // copy metadata and delete backup
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = copy_metadata(&backup, &write_path)
-                            .map_err(|e| log::error!("Failed to copy metadata on write: {e}"));
-                        let _ = std::fs::remove_file(backup)
-                            .map_err(|e| log::error!("Failed to remove backup file on write: {e}"));
-                    })
-                    .await;
-                }
-            }
-
-            write_result?;
             *saved_file_time.lock() = save_time;
 
             let event = DocumentSavedEvent {
@@ -2143,102 +2239,86 @@ impl Document {
         view_id: ViewId,
         emit_lsp_notification: bool,
     ) -> bool {
-        use helix_core::Assoc;
-
-        let old_doc = self.text().clone();
+        let old_doc = self.text.clone();
         let changes = transaction.changes();
         if !changes.apply(&mut self.text) {
             return false;
         }
 
-        if changes.is_empty() {
-            if let Some(selection) = transaction.selection() {
-                self.bump_selection_generation(view_id);
-                self.selections.insert(
-                    view_id,
-                    selection.clone().ensure_invariants(self.text.slice(..)),
-                );
-                helix_event::dispatch(SelectionDidChange {
-                    doc: self,
-                    view: view_id,
-                });
-            }
-            return true;
+        if !changes.is_empty() {
+            let mut diagnostics = DiagnosticChanges::default();
+            self.map_edit_state(&old_doc, changes, &mut diagnostics);
+            self.finish_edit(
+                &old_doc,
+                changes,
+                view_id,
+                emit_lsp_notification,
+                diagnostics,
+            );
         }
+        if let Some(selection) = transaction.selection() {
+            self.restore_transaction_selection(view_id, selection, changes.is_empty());
+            helix_event::dispatch(SelectionDidChange {
+                doc: self,
+                view: view_id,
+            });
+        }
+        true
+    }
 
-        self.formatter_cache.invalidate_after_change(
-            old_doc.slice(..),
-            self.text.slice(..),
-            changes,
+    fn restore_transaction_selection(
+        &mut self,
+        view: ViewId,
+        selection: &Selection,
+        selection_only: bool,
+    ) {
+        if selection_only {
+            self.bump_selection_generation(view);
+        }
+        self.selections.insert(
+            view,
+            selection.clone().ensure_invariants(self.text.slice(..)),
         );
-        let first_change = changes
+    }
+
+    fn first_changed_char(changes: &ChangeSet) -> usize {
+        changes
             .changes()
             .iter()
             .take_while(|operation| matches!(operation, helix_core::Operation::Retain(_)))
             .map(helix_core::Operation::len_chars)
-            .sum();
-        self.grapheme_position_cache.invalidate_after_change(
-            old_doc.slice(..),
-            first_change,
-            self.text.len_chars(),
-        );
-        self.modified_since_accessed = true;
-        self.version += 1;
+            .sum()
+    }
 
+    /// Keep mappings that depend on the exact sequence of edits in step with the rope.
+    fn map_edit_state(
+        &mut self,
+        old_doc: &Rope,
+        changes: &ChangeSet,
+        diagnostics: &mut DiagnosticChanges,
+    ) {
         for selection in self.selections.values_mut() {
             *selection = selection
                 .clone()
                 // Map through changes
-                .map(transaction.changes())
+                .map(changes)
                 // Ensure all selections across all views still adhere to invariants.
                 .ensure_invariants(self.text.slice(..));
         }
 
         for view_data in self.view_data.values_mut() {
-            view_data.view_position.anchor = transaction
-                .changes()
-                .map_pos(view_data.view_position.anchor, Assoc::Before);
+            view_data.view_position.anchor =
+                changes.map_pos(view_data.view_position.anchor, Assoc::Before);
         }
 
-        // generate revert to savepoint
-        if !self.savepoints.is_empty() {
-            let revert = transaction.invert(&old_doc);
-            self.savepoints
-                .retain_mut(|save_point| match save_point.upgrade() {
-                    Some(savepoint) => {
-                        let mut revert_to_savepoint = savepoint.revert.lock();
-                        *revert_to_savepoint =
-                            revert.clone().compose(mem::take(&mut revert_to_savepoint));
-                        true
-                    }
-                    None => false,
-                })
-        }
-
-        // update tree-sitter syntax tree
-        if let Some(syntax) = &mut self.syntax {
-            let loader = self.syn_loader.load();
-            if let Err(err) = syntax.update(
-                old_doc.slice(..),
-                self.text.slice(..),
-                transaction.changes(),
-                &loader,
-            ) {
-                log::error!("TS parser failed, disabling TS for the current buffer: {err}");
-                self.syntax = None;
-            }
-        }
-
-        // TODO: all of that should likely just be hooks
-        // start computing the diff in parallel
-        if let Some(diff_handle) = &self.diff_handle {
-            diff_handle.update_document(self.text.clone(), false);
-        }
-
-        // Edits strictly after every diagnostic cannot change positions, lines or
-        // ordering. Keep the shared snapshot and its generation in that case.
+        // A removed diagnostic stays removed even if a subsequent history step
+        // puts back the text it referred to.
+        diagnostics.annotation_start = diagnostics
+            .annotation_start
+            .map(|start| changes.map_pos(start, Assoc::Before));
+        let first_change = Self::first_changed_char(changes);
         if !self.diagnostics.is_empty() && first_change <= self.diagnostic_max_end {
-            self.map_diagnostics(&old_doc, changes, first_change);
+            self.map_diagnostics(old_doc, changes, first_change, diagnostics);
         }
 
         // Update the inlay hint annotations' positions, helping ensure they are displayed in the proper place
@@ -2250,9 +2330,6 @@ impl Document {
             );
         };
 
-        for request in self.inlay_hint_requests.values_mut() {
-            request.controller.cancel();
-        }
         for text_annotation in self.inlay_hints.values_mut() {
             let DocumentInlayHints {
                 id: _,
@@ -2269,7 +2346,6 @@ impl Document {
             apply_inlay_hint_changes(parameter_inlay_hints);
             apply_inlay_hint_changes(other_inlay_hints);
             apply_inlay_hint_changes(padding_after_inlay_hints);
-            text_annotation.refresh_layout_keys();
         }
 
         for highlights in self.document_highlights.values_mut() {
@@ -2291,28 +2367,89 @@ impl Document {
                 range.start < range.end
             });
         }
+    }
+
+    /// Publish the final document and run document-wide work once.
+    fn finish_edit(
+        &mut self,
+        old_doc: &Rope,
+        changes: &ChangeSet,
+        view_id: ViewId,
+        emit_lsp_notification: bool,
+        diagnostics: DiagnosticChanges,
+    ) {
+        self.modified_since_accessed = true;
+        self.version += 1;
+
+        if !changes.is_empty() {
+            self.formatter_cache.invalidate_after_change(
+                old_doc.slice(..),
+                self.text.slice(..),
+                changes,
+            );
+            self.grapheme_position_cache.invalidate_after_change(
+                old_doc.slice(..),
+                Self::first_changed_char(changes),
+                self.text.len_chars(),
+            );
+
+            // generate revert to savepoint
+            if !self.savepoints.is_empty() {
+                let revert = Transaction::from(changes.invert(old_doc));
+                self.savepoints
+                    .retain_mut(|save_point| match save_point.upgrade() {
+                        Some(savepoint) => {
+                            let mut revert_to_savepoint = savepoint.revert.lock();
+                            *revert_to_savepoint =
+                                revert.clone().compose(mem::take(&mut revert_to_savepoint));
+                            true
+                        }
+                        None => false,
+                    })
+            }
+
+            // update tree-sitter syntax tree
+            if let Some(syntax) = &mut self.syntax {
+                let loader = self.syn_loader.load();
+                if let Err(err) =
+                    syntax.update(old_doc.slice(..), self.text.slice(..), changes, &loader)
+                {
+                    log::error!("TS parser failed, disabling TS for the current buffer: {err}");
+                    self.syntax = None;
+                }
+            }
+
+            // TODO: all of that should likely just be hooks
+            // start computing the diff in parallel
+            if let Some(diff_handle) = &self.diff_handle {
+                diff_handle.update_document(self.text.clone(), false);
+            }
+        }
+
+        if diagnostics.removed {
+            self.refresh_diagnostic_snapshot();
+        } else if diagnostics.changed {
+            self.diagnostics_generation = self.diagnostics_generation.wrapping_add(1);
+            self.diagnostic_snapshot.take();
+        }
+        if let Some(start) = diagnostics.annotation_start {
+            self.formatter_cache
+                .invalidate_annotations_from(self.text.slice(..), start);
+        }
+        for request in self.inlay_hint_requests.values_mut() {
+            request.controller.cancel();
+        }
+        for hints in self.inlay_hints.values_mut() {
+            hints.refresh_layout_keys();
+        }
 
         helix_event::dispatch(DocumentDidChange {
             doc: self,
             view: view_id,
-            old_text: &old_doc,
+            old_text: old_doc,
             changes,
             ghost_transaction: !emit_lsp_notification,
         });
-
-        // if specified, the current selection should instead be replaced by transaction.selection
-        if let Some(selection) = transaction.selection() {
-            self.selections.insert(
-                view_id,
-                selection.clone().ensure_invariants(self.text.slice(..)),
-            );
-            helix_event::dispatch(SelectionDidChange {
-                doc: self,
-                view: view_id,
-            });
-        }
-
-        true
     }
 
     fn apply_inner(
@@ -2352,38 +2489,47 @@ impl Document {
         self.apply_inner(transaction, view_id, false)
     }
 
-    fn undo_redo_impl(&mut self, view: &mut View, undo: bool) -> bool {
+    fn undo_redo_impl(&mut self, view: &mut View, count: usize, undo: bool) -> bool {
+        if count == 0 {
+            return true;
+        }
         if undo {
             self.append_changes_to_history(view);
         } else if !self.changes.is_empty() {
             return false;
         }
-        let mut history = self.history.take();
-        let txn = if undo { history.undo() } else { history.redo() };
-        let success = if let Some(txn) = txn {
-            self.apply_impl(txn, view.id, true)
-        } else {
-            false
-        };
-        self.history.set(history);
-
-        if success {
-            // reset changeset to fix len
-            self.changes = ChangeSet::new(self.text().slice(..));
-            // Sync with changes with the jumplist selections.
-            view.sync_changes(self);
+        view.sync_changes(self);
+        let history = self.history.get_mut();
+        let initial_revision = history.current_revision();
+        let mut transactions = Vec::new();
+        for _ in 0..count {
+            let Some(transaction) = (if undo { history.undo() } else { history.redo() }) else {
+                break;
+            };
+            transactions.push(transaction.clone());
         }
-        success
+        let complete = transactions.len() == count;
+        self.apply_history_steps(view, &transactions, initial_revision) && complete
     }
 
     /// Undo the last modification to the [`Document`]. Returns whether the undo was successful.
     pub fn undo(&mut self, view: &mut View) -> bool {
-        self.undo_redo_impl(view, true)
+        self.undo_steps(view, 1)
     }
 
     /// Redo the last modification to the [`Document`]. Returns whether the redo was successful.
     pub fn redo(&mut self, view: &mut View) -> bool {
-        self.undo_redo_impl(view, false)
+        self.redo_steps(view, 1)
+    }
+
+    /// Undo up to `count` revisions. Returns whether the full count was reached.
+    pub fn undo_steps(&mut self, view: &mut View, count: usize) -> bool {
+        self.undo_redo_impl(view, count, true)
+    }
+
+    /// Redo up to `count` revisions. Returns whether the full count was reached.
+    pub fn redo_steps(&mut self, view: &mut View, count: usize) -> bool {
+        self.undo_redo_impl(view, count, false)
     }
 
     /// Creates a reference counted snapshot (called savpepoint) of the document.
@@ -2443,24 +2589,81 @@ impl Document {
         } else if !self.changes.is_empty() {
             return false;
         }
-        let txns = if earlier {
-            self.history.get_mut().earlier(uk)
+        view.sync_changes(self);
+        let history = self.history.get_mut();
+        let initial_revision = history.current_revision();
+        let transactions = if earlier {
+            history.earlier(uk)
         } else {
-            self.history.get_mut().later(uk)
+            history.later(uk)
         };
-        let mut success = false;
-        for txn in txns {
-            if self.apply_impl(&txn, view.id, true) {
-                success = true;
+        self.apply_history_steps(view, &transactions, initial_revision)
+    }
+
+    fn apply_history_steps(
+        &mut self,
+        view: &mut View,
+        transactions: &[Transaction],
+        initial_revision: usize,
+    ) -> bool {
+        if transactions.is_empty() {
+            return false;
+        }
+
+        let original = self.text.clone();
+        let mut combined: Option<Cow<'_, ChangeSet>> = None;
+        let mut diagnostics = DiagnosticChanges::default();
+        let mut selection_changed = false;
+        let mut colors = (transactions.len() > 1)
+            .then(|| self.color_swatches.as_ref().map(HistoryColorRanges::new))
+            .flatten();
+        for transaction in transactions {
+            let before = self.text.clone();
+            let changes = transaction.changes();
+            if !changes.is_empty() {
+                if !changes.apply(&mut self.text) {
+                    // History steps are contiguous. A length mismatch can only
+                    // occur at entry, before any text has been mapped.
+                    debug_assert!(combined.is_none());
+                    let history = self.history.get_mut();
+                    let current = history.current_revision();
+                    if current > initial_revision {
+                        history.earlier(UndoKind::Steps(current - initial_revision));
+                    } else {
+                        history.later(UndoKind::Steps(initial_revision - current));
+                    }
+                    return false;
+                }
+                self.map_edit_state(&before, changes, &mut diagnostics);
+                if let Some(colors) = &mut colors {
+                    colors.map(changes);
+                }
+                combined = Some(match combined {
+                    Some(previous) => Cow::Owned(previous.into_owned().compose(changes.clone())),
+                    None => Cow::Borrowed(changes),
+                });
             }
+            if let Some(selection) = transaction.selection() {
+                self.restore_transaction_selection(view.id, selection, changes.is_empty());
+                selection_changed = true;
+            }
+            // Jump-list anchors also have affinities and must see each rope.
+            view.apply(transaction, self);
         }
-        if success {
-            // reset changeset to fix len
-            self.changes = ChangeSet::new(self.text().slice(..));
-            // Sync with changes with the jumplist selections.
-            view.sync_changes(self);
+        self.changes = ChangeSet::new(self.text.slice(..));
+        if let Some(changes) = combined {
+            if let (Some(tracked), Some(colors)) = (colors, &mut self.color_swatches) {
+                tracked.retain_survivors(colors);
+            }
+            self.finish_edit(&original, &changes, view.id, true, diagnostics);
         }
-        success
+        if selection_changed {
+            helix_event::dispatch(SelectionDidChange {
+                doc: self,
+                view: view.id,
+            });
+        }
+        true
     }
 
     /// Undo modifications to the [`Document`] according to `uk`.
@@ -2542,10 +2745,7 @@ impl Document {
 
     /// Get the current revision number
     pub fn get_current_revision(&mut self) -> usize {
-        let history = self.history.take();
-        let current_revision = history.current_revision();
-        self.history.set(history);
-        current_revision
+        self.history.get_mut().current_revision()
     }
 
     /// Corresponding language scope name. Usually `source.<lang>`.
@@ -2997,7 +3197,13 @@ impl Document {
         self.diagnostics_layout_generation
     }
 
-    fn map_diagnostics(&mut self, old_doc: &Rope, changes: &ChangeSet, first_change: usize) {
+    fn map_diagnostics(
+        &mut self,
+        old_doc: &Rope,
+        changes: &ChangeSet,
+        first_change: usize,
+        result: &mut DiagnosticChanges,
+    ) {
         let trailing = match changes.changes().last() {
             Some(helix_core::Operation::Retain(n)) => *n,
             _ => 0,
@@ -3020,8 +3226,7 @@ impl Document {
                     diagnostic.line = diagnostic.line.saturating_add_signed(line_delta);
                 }
                 self.diagnostic_max_end = self.diagnostic_max_end.saturating_add_signed(char_delta);
-                self.diagnostics_generation = self.diagnostics_generation.wrapping_add(1);
-                self.diagnostic_snapshot.take();
+                result.changed = true;
             }
             return;
         }
@@ -3081,16 +3286,16 @@ impl Document {
             });
         }
 
+        result.changed = true;
+        result.removed |= removed;
         if removed_diagnostic_start != usize::MAX {
-            self.formatter_cache
-                .invalidate_annotations_from(self.text.slice(..), removed_diagnostic_start);
-        }
-
-        if removed {
-            self.refresh_diagnostic_snapshot();
-        } else {
-            self.diagnostics_generation = self.diagnostics_generation.wrapping_add(1);
-            self.diagnostic_snapshot.take();
+            result.annotation_start = Some(
+                result
+                    .annotation_start
+                    .map_or(removed_diagnostic_start, |start| {
+                        start.min(removed_diagnostic_start)
+                    }),
+            );
         }
     }
 
@@ -3556,6 +3761,264 @@ mod test {
         );
         doc.set_path(Some(path));
         doc
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_save_replaces_the_file_and_preserves_permissions() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "original\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut original = std::fs::File::open(&path).unwrap();
+        let mut doc = document_for_save(&path);
+        doc.save::<&Path>(None, true).unwrap().await.unwrap();
+
+        let mut contents = String::new();
+        original.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "original\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[tokio::test]
+    async fn atomic_save_keeps_hard_link_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let link = dir.path().join("link");
+        std::fs::write(&path, "original\n").unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+
+        let mut doc = document_for_save(&link);
+        doc.save::<&Path>(None, true).unwrap().await.unwrap();
+
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(std::fs::metadata(&link).unwrap().ino(), inode);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "first\n");
+    }
+
+    #[tokio::test]
+    async fn atomic_save_leaves_the_destination_untouched_on_write_failure() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "original\n").unwrap();
+        let error = replace_file_atomically(&path, async |temporary| {
+            temporary.write_all(b"partial output").await?;
+            temporary.flush().await?;
+            assert_eq!(std::fs::read_to_string(&path)?, "original\n");
+            bail!("injected write failure")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected write failure");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn history_batches_match_single_steps_and_publish_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let batched_id = DocumentId::new(73_021);
+        let publications = Arc::new(AtomicUsize::new(0));
+        let count = publications.clone();
+        helix_event::register_event::<DocumentDidChange>();
+        helix_event::register_hook!(move |event: &mut DocumentDidChange<'_>| {
+            if event.doc.id() == batched_id {
+                let mut replay = event.old_text.clone();
+                assert!(event.changes.apply(&mut replay));
+                assert_eq!(&replay, event.doc.text());
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+
+        let loader = Arc::new(ArcSwap::from_pointee(
+            helix_core::config::default_lang_loader(),
+        ));
+        let mut ids = slotmap::SlotMap::<ViewId, ()>::with_key();
+        let active = ids.insert(());
+        let other = ids.insert(());
+        let fixture = |id| {
+            let mut doc = Document::from(
+                Rope::from_str("fn main() {\n    let base = 1;\n}\n"),
+                None,
+                Arc::new(ArcSwap::from_pointee(Config::default())),
+                loader.clone(),
+            );
+            doc.id = id;
+            doc.set_language_by_language_id("rust", &loader.load())
+                .unwrap();
+            let mut view = View::new(id, Default::default());
+            view.id = active;
+            doc.ensure_view_init(active);
+            doc.ensure_view_init(other);
+            for step in 0..20 {
+                let pos = doc.text().line_to_char(1);
+                let change = if step % 4 == 1 {
+                    (pos, doc.text().line_to_char(2), None)
+                } else {
+                    (
+                        pos,
+                        pos,
+                        Some(format!("    let step_{step} = {step};\n").into()),
+                    )
+                };
+                let edit = Transaction::change(doc.text(), std::iter::once(change))
+                    .with_selection(Selection::point(pos));
+                assert!(doc.apply(&edit, active));
+                doc.append_changes_to_history(&mut view);
+            }
+            doc.set_selection(other, Selection::single(12, 21));
+            doc.set_view_offset(
+                other,
+                ViewPosition {
+                    anchor: 20,
+                    ..Default::default()
+                },
+            );
+            view.push_jump(&mut doc, (id, Selection::single(12, 20)));
+            (doc, view)
+        };
+        let diagnose = |doc: &mut Document| {
+            let pos = doc.text().line_to_char(doc.text().len_lines() - 3);
+            let diagnostics = [12, pos].map(|start| Diagnostic {
+                range: helix_core::diagnostic::Range {
+                    start,
+                    end: start + 5,
+                },
+                ends_at_word: false,
+                starts_at_word: false,
+                zero_width: false,
+                line: doc.text().char_to_line(start),
+                message: String::new(),
+                severity: None,
+                code: None,
+                source: None,
+                data: None,
+                tags: Vec::new(),
+                provider: DiagnosticProvider::Lsp {
+                    server_id: LanguageServerId::default(),
+                    identifier: None,
+                },
+            });
+            doc.replace_diagnostics(diagnostics, &[], None);
+        };
+        let (mut batched, mut batch_view) = fixture(batched_id);
+        let (mut stepped, mut step_view) = fixture(DocumentId::new(73_022));
+        let saved_text = batched.text().clone();
+        let savepoint = batched.savepoint(&batch_view);
+        for operation in 0..4 {
+            diagnose(&mut batched);
+            diagnose(&mut stepped);
+            publications.store(0, Ordering::Relaxed);
+            let version = batched.version();
+            let diagnostics_generation = batched.diagnostics_generation();
+            for _ in 0..20 {
+                assert!(match operation {
+                    0 => stepped.undo(&mut step_view),
+                    1 => stepped.redo(&mut step_view),
+                    2 => stepped.earlier(&mut step_view, UndoKind::Steps(1)),
+                    _ => stepped.later(&mut step_view, UndoKind::Steps(1)),
+                });
+            }
+            assert!(match operation {
+                0 => batched.undo_steps(&mut batch_view, 20),
+                1 => batched.redo_steps(&mut batch_view, 20),
+                2 => batched.earlier(&mut batch_view, UndoKind::Steps(20)),
+                _ => batched.later(&mut batch_view, UndoKind::Steps(20)),
+            });
+
+            assert_eq!(batched.version(), version + 1);
+            assert_eq!(batched.diagnostics_generation(), diagnostics_generation + 1);
+            assert_eq!(publications.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                batched.get_current_revision(),
+                stepped.get_current_revision()
+            );
+            assert_eq!(batched.text(), stepped.text());
+            assert_eq!(batched.selections(), stepped.selections());
+            assert_eq!(batched.view_offset(other), stepped.view_offset(other));
+            assert!(batch_view
+                .jumps
+                .iter()
+                .map(|(_, selection)| selection)
+                .eq(step_view.jumps.iter().map(|(_, selection)| selection)));
+            let positions = |doc: &Document| {
+                doc.diagnostics()
+                    .iter()
+                    .map(|d| (d.range, d.line))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(positions(&batched), positions(&stepped));
+            let tree = |doc: &Document| {
+                let mut shape = String::new();
+                let root = doc.syntax().unwrap().tree().root_node();
+                let bytes = root.byte_range();
+                syntax::pretty_print_tree(&mut shape, root).unwrap();
+                (bytes, shape)
+            };
+            assert_eq!(tree(&batched), tree(&stepped));
+            let mut restored = batched.text().clone();
+            assert!(savepoint.revert.lock().apply(&mut restored));
+            assert_eq!(restored, saved_text);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_history_edits_still_invalidate_affected_colors() {
+        let mut doc = Document::from(
+            Rope::from_str("alpha beta\n"),
+            None,
+            Arc::new(ArcSwap::from_pointee(Config::default())),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        let mut view = View::new(doc.id(), Default::default());
+        doc.ensure_view_init(view.id);
+        for change in [(2, 2, Some("x".into())), (2, 3, None)] {
+            let edit = Transaction::change(doc.text(), std::iter::once(change));
+            assert!(doc.apply(&edit, view.id));
+            doc.append_changes_to_history(&mut view);
+        }
+        let red = Theme::rgb_highlight(255, 0, 0);
+        doc.color_swatches = Some(DocumentColorSwatches {
+            swatch_ranges: vec![0..5, 6..10],
+            colors: vec![red, red],
+            swatch_rgba: vec![[1., 0., 0., 1.]; 2],
+            color_ranges: Arc::new(vec![(red, 0..5), (red, 6..10)]),
+            range_rgba: vec![[1., 0., 0., 1.]; 2],
+            ..Default::default()
+        });
+        let version = doc.version();
+        assert!(doc.undo_steps(&mut view, 2));
+        assert_eq!(doc.text(), &Rope::from_str("alpha beta\n"));
+        assert_eq!(doc.version(), version + 1);
+        let colors = doc.color_swatches.as_ref().unwrap();
+        assert_eq!(
+            colors.swatch_ranges,
+            vec![std::ops::Range { start: 6, end: 10 }]
+        );
+        assert_eq!(&*colors.color_ranges, &[(red, 6..10)]);
+        assert_eq!(colors.swatch_rgba.len(), 1);
+        assert_eq!(colors.range_rgba.len(), 1);
+        assert!(!doc.redo_steps(&mut view, 3));
+        assert_eq!(doc.get_current_revision(), 2);
+        assert_eq!(doc.version(), version + 2);
+        assert!(doc.undo_steps(&mut view, 0));
+        assert_eq!(doc.version(), version + 2);
     }
 
     #[test]

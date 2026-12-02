@@ -6,7 +6,10 @@ use helix_view::document::Mode;
 use helix_view::input::KeyEvent;
 use helix_view::keyboard::KeyCode;
 use std::sync::Arc;
-use std::{borrow::Cow, ops::RangeFrom};
+use std::{
+    borrow::Cow,
+    ops::{Range, RangeFrom},
+};
 use tui::buffer::Buffer as Surface;
 use tui::text::Span;
 use tui::widgets::{Block, Widget};
@@ -14,10 +17,11 @@ use tui::widgets::{Block, Widget};
 use helix_core::{
     unicode::segmentation::{GraphemeCursor, UnicodeSegmentation},
     unicode::width::UnicodeWidthStr,
-    Position,
+    Position, RopeSlice, Syntax,
 };
 use helix_view::{
     graphics::{CursorKind, Margin, Rect},
+    theme::Theme,
     Editor,
 };
 
@@ -32,12 +36,7 @@ pub struct Prompt {
     prompt: Cow<'static, str>,
     line: String,
     cursor: usize,
-    // Fields used for Component callbacks and rendering:
-    line_area: Rect,
-    anchor: usize,
-    truncate_start: bool,
-    truncate_end: bool,
-    // ---
+    rendered_area: Option<Rect>,
     completion: Vec<Completion>,
     selection: Option<usize>,
     history_register: Option<char>,
@@ -79,6 +78,22 @@ fn is_word_sep(c: char) -> bool {
     c == std::path::MAIN_SEPARATOR || c.is_whitespace()
 }
 
+struct InputWindow {
+    bytes: Range<usize>,
+    cursor_col: usize,
+    elide_left: bool,
+    elide_right: bool,
+}
+
+fn display_grapheme(grapheme: &str) -> &str {
+    match grapheme {
+        "\t" => "    ",
+        "\r" | "\n" | "\r\n" => "↵",
+        _ if grapheme.chars().any(char::is_control) => "�",
+        _ => grapheme,
+    }
+}
+
 impl Prompt {
     pub fn new(
         prompt: Cow<'static, str>,
@@ -90,10 +105,7 @@ impl Prompt {
             prompt,
             line: String::new(),
             cursor: 0,
-            line_area: Rect::default(),
-            anchor: 0,
-            truncate_start: false,
-            truncate_end: false,
+            rendered_area: None,
             completion: Vec::new(),
             selection: None,
             history_register,
@@ -157,6 +169,10 @@ impl Prompt {
     pub fn recalculate_completion(&mut self, editor: &Editor) {
         self.exit_selection();
         self.completion = (self.completion_fn)(editor, &self.line);
+    }
+
+    fn notify_update(&mut self, cx: &mut Context) {
+        (self.callback_fn)(cx, &self.line, PromptEvent::Update);
     }
 
     /// Compute the cursor position after applying movement
@@ -401,7 +417,121 @@ impl Prompt {
 const BASE_WIDTH: u16 = 30;
 
 impl Prompt {
+    fn input_area(&self, area: Rect) -> Rect {
+        let label_width = self.prompt.width().min(area.width as usize) as u16;
+        let input = area
+            .clip_top(area.height.saturating_sub(1))
+            .clip_left(label_width);
+        input.clip_right(if input.width > 2 { 2 } else { 0 })
+    }
+
+    fn input_window(&self, width: usize) -> InputWindow {
+        debug_assert!(width > 0);
+        let line = self.line.as_str();
+        let mut cursor = GraphemeCursor::new(self.cursor, line.len(), true);
+        let caret = if cursor.is_boundary(line, 0) == Ok(false) {
+            cursor.prev_boundary(line, 0).ok().flatten().unwrap_or(0)
+        } else {
+            self.cursor
+        };
+        let before = &line[..caret];
+        let after = &line[caret..];
+        let caret_width = after
+            .graphemes(true)
+            .next()
+            .map_or(1, |g| display_grapheme(g).width().max(1));
+        let before_budget = width.saturating_sub(caret_width);
+        let mut start = caret;
+        let mut before_width = 0;
+        for (byte, grapheme) in before.grapheme_indices(true).rev() {
+            let next_width = before_width + display_grapheme(grapheme).width();
+            let marker_width = usize::from(byte > 0 && before_budget > 0);
+            if next_width + marker_width > before_budget {
+                break;
+            }
+            start = byte;
+            before_width = next_width;
+        }
+        let elide_left = start > 0 && before_budget > 0;
+        let cursor_col = before_width + usize::from(elide_left);
+
+        let mut remaining = width - cursor_col;
+        let mut end = caret;
+        for (offset, grapheme) in after.grapheme_indices(true) {
+            let next_end = caret + offset + grapheme.len();
+            let grapheme_width = display_grapheme(grapheme).width();
+            // A right ellipsis can take a text cell after the caret. Keep the
+            // whole grapheme at the caret whenever it fits.
+            if grapheme_width > remaining
+                || (grapheme_width == remaining && offset > 0 && next_end < line.len())
+            {
+                break;
+            }
+            end = next_end;
+            remaining -= grapheme_width;
+        }
+        InputWindow {
+            bytes: start..end,
+            cursor_col,
+            elide_left,
+            elide_right: end < line.len() && remaining > 0,
+        }
+    }
+
+    fn render_input(&self, area: Rect, surface: &mut Surface, theme: &Theme, window: InputWindow) {
+        let loader = self.language.as_ref().map(|(_, loader)| loader.load());
+        let text = RopeSlice::from(self.line.as_str());
+        let syntax =
+            self.language
+                .as_ref()
+                .zip(loader.as_deref())
+                .and_then(|((language, _), loader)| {
+                    let language = loader.language_for_match(RopeSlice::from(*language))?;
+                    Syntax::new(text, language, loader).ok()
+                });
+        let mut highlighter = syntax
+            .as_ref()
+            .zip(loader.as_deref())
+            .map(|(syntax, loader)| {
+                // Parse the full input so a clipped token retains its syntax context.
+                syntax.display_highlighter(text, loader, 0..window.bytes.end as u32)
+            });
+        let prompt_style = theme.get("ui.text");
+        let text_style = if self.language.is_some() && syntax.is_none() {
+            theme.get("markup.raw.inline")
+        } else {
+            prompt_style
+        };
+
+        let mut x = area.x;
+        let y = area.y;
+        if window.elide_left {
+            surface.set_grapheme(x, y, "…", 1, prompt_style);
+            x += 1;
+        }
+        let start = window.bytes.start;
+        for (offset, grapheme) in self.line[window.bytes].grapheme_indices(true) {
+            let style = highlighter.as_mut().map_or(text_style, |highlighter| {
+                highlighter
+                    .seek_to((start + offset) as u32)
+                    .iter()
+                    .fold(text_style, |style, &highlight| {
+                        style.patch(theme.highlight(highlight))
+                    })
+            });
+            let display = display_grapheme(grapheme);
+            x = surface.set_stringn(x, y, display, display.width(), style).0;
+        }
+        if window.elide_right {
+            surface.set_grapheme(x, y, "…", 1, prompt_style);
+        }
+    }
+
     pub fn render_prompt(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
+        self.rendered_area = Some(area);
+        if area.area() == 0 {
+            return;
+        }
         let theme = &cx.editor.theme;
         let prompt_color = theme.get("ui.text");
         let completion_color = theme.get("ui.menu");
@@ -513,90 +643,35 @@ impl Prompt {
         let line = area.height - 1;
         surface.clear_with(area.clip_top(line), background);
         // render buffer text
-        surface.set_string(area.x, area.y + line, &self.prompt, prompt_color);
+        surface.set_stringn(
+            area.x,
+            area.y + line,
+            &self.prompt,
+            area.width as usize,
+            prompt_color,
+        );
 
-        self.line_area = area
-            .clip_left(self.prompt.len() as u16)
-            .clip_top(line)
-            .clip_right(2);
-
+        let input = self.input_area(area);
+        if input.width == 0 {
+            return;
+        }
         if self.line.is_empty() {
-            self.anchor = 0;
             // Show the most recently entered value as a suggestion.
             if let Some(suggestion) = self.first_history_completion(cx.editor) {
-                surface.set_string(
-                    self.line_area.x,
-                    self.line_area.y,
+                surface.set_stringn(
+                    input.x,
+                    input.y,
                     &suggestion,
+                    input.width as usize,
                     suggestion_color,
                 );
             }
-        } else if let Some((language, loader)) = self.language.as_ref() {
-            let mut text: ui::text::Text = crate::ui::markdown::highlighted_code_block(
-                &self.line,
-                language,
-                Some(&cx.editor.theme),
-                &loader.load(),
-                None,
-            )
-            .into();
-            text.render(self.line_area, surface, cx);
         } else {
-            let line_width = self.line_area.width as usize;
-
-            if self.line.width() < line_width {
-                self.anchor = 0;
-            } else if self.cursor <= self.anchor {
-                // Ensure the grapheme under the cursor is in view.
-                self.anchor = self.line[..self.cursor]
-                    .grapheme_indices(true)
-                    .next_back()
-                    .map(|(i, _)| i)
-                    .unwrap_or_default();
-            } else if self.line[self.anchor..self.cursor].width() > line_width {
-                // Set the anchor to the last grapheme cluster before the width is exceeded.
-                let mut width = 0;
-                self.anchor = self.line[..self.cursor]
-                    .grapheme_indices(true)
-                    .rev()
-                    .find_map(|(idx, g)| {
-                        width += g.width();
-                        if width > line_width {
-                            Some(idx + g.len())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap();
-            }
-
-            self.truncate_start = self.anchor > 0;
-            self.truncate_end = self.line[self.anchor..].width() > line_width;
-
-            // if we keep inserting characters just before the end elipsis, we move the anchor
-            // so that those new characters are displayed
-            if self.truncate_end && self.line[self.anchor..self.cursor].width() >= line_width {
-                // Move the anchor forward by one non-zero-width grapheme.
-                self.anchor += self.line[self.anchor..]
-                    .grapheme_indices(true)
-                    .find_map(|(idx, g)| {
-                        if g.width() > 0 {
-                            Some(idx + g.len())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap();
-            }
-
-            surface.set_string_anchored(
-                self.line_area.x,
-                self.line_area.y,
-                self.truncate_start,
-                self.truncate_end,
-                &self.line.as_str()[self.anchor..],
-                line_width,
-                |_| prompt_color,
+            self.render_input(
+                input,
+                surface,
+                &cx.editor.theme,
+                self.input_window(input.width as usize),
             );
         }
     }
@@ -607,7 +682,7 @@ impl Component for Prompt {
         let event = match event {
             Event::Paste(data) => {
                 self.insert_str(data, cx.editor);
-                self.recalculate_completion(cx.editor);
+                self.notify_update(cx);
                 return EventResult::Consumed(None);
             }
             Event::Key(event) => *event,
@@ -757,7 +832,7 @@ impl Component for Prompt {
                 modifiers: _,
             } => {
                 self.insert_char(c, cx);
-                (self.callback_fn)(cx, &self.line, PromptEvent::Update);
+                self.notify_update(cx);
             }
             _ => (),
         };
@@ -770,31 +845,153 @@ impl Component for Prompt {
     }
 
     fn cursor(&self, area: Rect, editor: &Editor) -> (Option<Position>, CursorKind) {
-        let area = area
-            .clip_left(self.prompt.len() as u16)
-            .clip_right(if self.prompt.is_empty() { 2 } else { 0 });
-
-        let mut col = area.left() as usize + self.line[self.anchor..self.cursor].width();
-
-        // ensure the cursor does not go beyond elipses
-        if self.truncate_end
-            && self.line[self.anchor..self.cursor].width() >= self.line_area.width as usize
-        {
-            col -= 1;
-        }
-
-        if self.truncate_start && self.cursor == self.anchor {
-            col += self.line[self.cursor..]
-                .graphemes(true)
-                .next()
-                .map_or(0, |g| g.width());
-        }
-
-        let line = area.height as usize - 1;
+        // A picker can reserve part of its input row for the match count.
+        let area = self
+            .rendered_area
+            .filter(|rendered| {
+                rendered.x == area.x
+                    && rendered.y == area.y
+                    && rendered.height == area.height
+                    && rendered.width <= area.width
+            })
+            .unwrap_or(area);
+        let input = self.input_area(area);
+        let position = (input.area() > 0).then(|| {
+            let window = self.input_window(input.width as usize);
+            Position::new(input.y as usize, input.x as usize + window.cursor_col)
+        });
 
         (
-            Some(Position::new(area.y as usize + line, col)),
+            position,
             editor.config().cursor_shape.from_mode(Mode::Insert),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use arc_swap::access::Map;
+    use helix_view::theme;
+
+    use super::*;
+    use crate::{config::Config, job::Jobs};
+
+    fn editor() -> Editor {
+        let config = Arc::new(ArcSwap::from_pointee(Config::default()));
+        let handlers = crate::handlers::setup_for_test(config.clone());
+        Editor::new(
+            Rect::new(0, 0, 80, 24),
+            Arc::new(theme::Loader::new(&[])),
+            Arc::new(ArcSwap::from_pointee(
+                helix_core::config::default_lang_loader(),
+            )),
+            Arc::new(Map::new(config, |config: &Config| &config.editor)),
+            handlers,
+            helix_loader::workspace_trust::WorkspaceTrust::fully_trusted(),
+        )
+    }
+
+    fn jobs() -> Jobs {
+        Jobs {
+            wait_futures: Default::default(),
+            callbacks: tokio::sync::mpsc::channel(1).1,
+            status_messages: tokio::sync::mpsc::channel(1).1,
+            poll_wait_futures_first: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn paste_updates_live_prompt_once() {
+        let completions = Rc::new(RefCell::new(Vec::new()));
+        let updates = Rc::new(RefCell::new(Vec::new()));
+        let mut prompt = Prompt::new(
+            "/".into(),
+            None,
+            {
+                let completions = completions.clone();
+                move |_, input| {
+                    completions.borrow_mut().push(input.to_owned());
+                    Vec::new()
+                }
+            },
+            {
+                let updates = updates.clone();
+                move |_, input, event| {
+                    assert!(event == PromptEvent::Update);
+                    updates.borrow_mut().push(input.to_owned());
+                }
+            },
+        );
+        let mut editor = editor();
+        let mut jobs = jobs();
+        let mut cx = Context {
+            editor: &mut editor,
+            jobs: &mut jobs,
+            scroll: None,
+        };
+        assert!(matches!(
+            prompt.handle_event(&Event::Paste("界+".into()), &mut cx),
+            EventResult::Consumed(None)
+        ));
+        assert_eq!(prompt.line(), "界+");
+        assert_eq!(completions.borrow().as_slice(), ["界+"]);
+        assert_eq!(updates.borrow().as_slice(), ["界+"]);
+    }
+
+    #[tokio::test]
+    async fn highlighted_prompt_scrolls_at_grapheme_boundaries() {
+        let mut editor = editor();
+        editor
+            .set_theme(
+                toml::from_str(
+                    r##"
+                    "ui.selection" = "#333333"
+                    "ui.text" = "#dddddd"
+                    "punctuation.bracket" = "#ff0000"
+                    "ui.background" = { bg = "#111111" }
+                    "##,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut prompt = Prompt::new("λ ".into(), None, |_, _| Vec::new(), |_, _, _| {})
+            .with_language("regex", editor.syn_loader.clone())
+            .with_line("(界e\u{301})".repeat(12), &editor);
+        let mut jobs = jobs();
+        let mut cx = Context {
+            editor: &mut editor,
+            jobs: &mut jobs,
+            scroll: None,
+        };
+        let area = Rect::new(3, 2, 12, 1);
+        let mut surface = Surface::empty(area);
+        let x = area.x + 2;
+        let y = area.y;
+        let bracket_color = cx.editor.theme.get("punctuation.bracket").fg.unwrap();
+
+        prompt.move_start();
+        prompt.render(area, &mut surface, &mut cx);
+        assert_eq!(
+            prompt.cursor(area, cx.editor).0,
+            Some(Position::new(y.into(), x.into()))
+        );
+        assert_eq!(surface[(x, y)].symbol.as_str(), "(");
+        assert_eq!(surface[(x, y)].fg, bracket_color);
+        assert_eq!(surface[(x + 1, y)].symbol.as_str(), "界");
+        assert_eq!(surface[(x + 3, y)].symbol.as_str(), "e\u{301}");
+        assert_eq!(surface[(x + 6, y)].symbol.as_str(), "…");
+
+        prompt.move_end();
+        prompt.render(area, &mut surface, &mut cx);
+        // The picker may have a wider cursor area because it includes its match count.
+        let cursor = prompt.cursor(area.with_width(16), cx.editor).0;
+        assert_eq!(cursor, Some(Position::new(y.into(), usize::from(x) + 7)));
+        assert_eq!(surface[(x, y)].symbol.as_str(), "…");
+        assert_eq!(surface[(x + 3, y)].symbol.as_str(), "界");
+        assert_eq!(surface[(x + 5, y)].symbol.as_str(), "e\u{301}");
+        assert_eq!(surface[(x + 6, y)].symbol.as_str(), ")");
+        assert_eq!(surface[(x + 6, y)].fg, bracket_color);
     }
 }

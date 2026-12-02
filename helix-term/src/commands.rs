@@ -84,6 +84,7 @@ use std::{
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use helix_stdx::Url;
@@ -2621,26 +2622,40 @@ fn make_search_word_bounded(cx: &mut Context) {
     }
 }
 
-fn global_search(cx: &mut Context) {
-    #[derive(Debug)]
-    struct FileResult {
-        path: Cow<'static, Path>,
-        /// 0 indexed line start
-        line_start: usize,
-        /// 0 indexed line end
-        line_end: usize,
-    }
+#[derive(Debug)]
+struct SearchFile {
+    path: PathBuf,
+    label: PathBuf,
+}
 
-    impl FileResult {
-        fn new(path: &Path, line_start: usize, line_end: usize) -> Self {
-            Self {
-                path: helix_stdx::path::get_relative_path(path.to_path_buf()),
-                line_start,
-                line_end,
-            }
+impl SearchFile {
+    fn new(root: &Path, path: &Path) -> Self {
+        let label = path.strip_prefix(root).unwrap_or(path).to_owned();
+        let path = helix_stdx::path::normalize(root.join(path));
+        Self { path, label }
+    }
+}
+
+#[derive(Debug)]
+struct FileResult {
+    file: Arc<SearchFile>,
+    /// 0 indexed line start
+    line_start: usize,
+    /// 0 indexed line end
+    line_end: usize,
+}
+
+impl FileResult {
+    fn new(file: Arc<SearchFile>, line_start: usize, line_end: usize) -> Self {
+        Self {
+            file,
+            line_start,
+            line_end,
         }
     }
+}
 
+fn global_search(cx: &mut Context) {
     struct GlobalSearchConfig {
         smart_case: bool,
         file_picker_config: helix_view::editor::FilePickerConfig,
@@ -2678,7 +2693,7 @@ fn global_search(cx: &mut Context) {
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .multi_line(true)
             .build();
-        WalkBuilder::new(root)
+        WalkBuilder::new(&root)
             .threads(helix_stdx::cpu::auxiliary_worker_count())
             .hidden(config.hidden)
             .parents(config.parents)
@@ -2698,6 +2713,7 @@ fn global_search(cx: &mut Context) {
                 let injector = injector.clone();
                 let cancellation = cancellation.clone();
                 let documents = &documents;
+                let root = &root;
                 Box::new(move |entry: Result<DirEntry, ignore::Error>| -> WalkState {
                     // Check directories and nonmatching files too: a query with
                     // no hits must not keep scanning after it becomes obsolete.
@@ -2714,11 +2730,14 @@ fn global_search(cx: &mut Context) {
                         return WalkState::Continue;
                     }
                     let mut stop = false;
+                    let mut file = None;
                     let sink = sinks::UTF8(|line_start, line_content| {
                         let line_start = line_start as usize - 1;
                         let line_end = line_start + line_content.lines().count() - 1;
+                        let file = file
+                            .get_or_insert_with(|| Arc::new(SearchFile::new(root, entry.path())));
                         stop = injector
-                            .push(FileResult::new(entry.path(), line_start, line_end))
+                            .push(FileResult::new(Arc::clone(file), line_start, line_end))
                             .is_err();
                         Ok(!stop)
                     });
@@ -2763,7 +2782,7 @@ fn global_search(cx: &mut Context) {
         PickerColumn::new("path", |item: &FileResult, config: &GlobalSearchConfig| {
             config
                 .style
-                .stylize(Some(&item.path), Some(item.line_start))
+                .stylize(Some(&item.file.label), Some(item.line_start))
         })
         .cached(),
         PickerColumn::hidden("contents"),
@@ -2771,7 +2790,7 @@ fn global_search(cx: &mut Context) {
 
     let get_files = |query: &str,
                      editor: &mut Editor,
-                     config: std::sync::Arc<GlobalSearchConfig>,
+                     config: Arc<GlobalSearchConfig>,
                      injector: &ui::picker::Injector<_, _>| {
         if query.is_empty() {
             return async { Ok(()) }.boxed();
@@ -2826,12 +2845,13 @@ fn global_search(cx: &mut Context) {
         config,
         move |cx,
               FileResult {
-                  path,
+                  file,
                   line_start,
                   line_end,
                   ..
               },
               action| {
+            let path = &file.path;
             let doc = match cx.editor.open(path, action) {
                 Ok(id) => doc_mut!(cx.editor, &id),
                 Err(e) => {
@@ -2863,11 +2883,11 @@ fn global_search(cx: &mut Context) {
     .with_preview(
         |_editor,
          FileResult {
-             path,
+             file,
              line_start,
              line_end,
              ..
-         }| { Some((path.as_ref().into(), Some((*line_start, *line_end)))) },
+         }| { Some((file.path.as_path().into(), Some((*line_start, *line_end)))) },
     )
     .with_history_register(Some(reg))
     .with_dynamic_query(get_files, Some(275));
@@ -4867,22 +4887,16 @@ pub mod insert {
 fn undo(cx: &mut Context) {
     let count = cx.count();
     let (view, doc) = current!(cx.editor);
-    for _ in 0..count {
-        if !doc.undo(view) {
-            cx.editor.set_status("Already at oldest change");
-            break;
-        }
+    if !doc.undo_steps(view, count) {
+        cx.editor.set_status("Already at oldest change");
     }
 }
 
 fn redo(cx: &mut Context) {
     let count = cx.count();
     let (view, doc) = current!(cx.editor);
-    for _ in 0..count {
-        if !doc.redo(view) {
-            cx.editor.set_status("Already at newest change");
-            break;
-        }
+    if !doc.redo_steps(view, count) {
+        cx.editor.set_status("Already at newest change");
     }
 }
 
@@ -7327,6 +7341,29 @@ fn lsp_or_syntax_workspace_symbol_picker(cx: &mut Context) {
 #[cfg(test)]
 mod repeat_search_and_link_tests {
     use super::*;
+
+    #[test]
+    fn global_search_hits_keep_their_absolute_file_and_search_root_label() {
+        let original = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let relative = Path::new("src").join("main.rs");
+        let target = original.path().join(&relative);
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "original search result").unwrap();
+        let file = Arc::new(SearchFile::new(original.path(), &target));
+        let first = FileResult::new(file.clone(), 1, 1);
+        let second = FileResult::new(file, 3, 5);
+
+        assert!(Arc::ptr_eq(&first.file, &second.file));
+        assert_eq!((second.line_start, second.line_end), (3, 5));
+        assert_eq!(first.file.label, relative);
+        assert!(first.file.path.is_absolute());
+        assert_eq!(
+            std::fs::read_to_string(other.path().join(&first.file.path)).unwrap(),
+            "original search result"
+        );
+        assert_ne!(other.path().join(&first.file.label), first.file.path);
+    }
 
     #[test]
     fn repeat_search_reuses_unchanged_entry_and_invalidates_on_edits_and_query_changes() {

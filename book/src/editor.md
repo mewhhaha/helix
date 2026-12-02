@@ -218,20 +218,23 @@ must be enabled; Ghostty's `image-storage-limit = 0` disables images.
 Cursor jumps, including `gw` jumps that scroll the target into view, animate.
 Scrolling without moving the cursor, view changes, mode changes, and popups reset
 the animation. Automatic key-prefix help pauses graphics and retains the cursor
-position for the completed command. Frames update about 60 times per second
-during movement and stop when the cursor settles.
+position for the completed command. Frames stop when the cursor settles.
+The default rate is 60 Hz. Set `frame-rate` to `120` or `144` to request smoother
+motion on a high-refresh display.
 
 Ghostty 1.4.0 and newer play prepared clips using terminal animation support,
 without Helix frame timers. Kitty and older or unidentified Ghostty versions
 use editor-driven frames. Detection uses `TERM_PROGRAM_VERSION`; development
-versions retain the fallback. Decoded clip storage is limited to 4 MiB per clip,
-with at most two clips during replacement. Large jumps or long animations can
-shorten the stretch to stay within that limit.
+versions retain the fallback. Each clip holds up to 64 frames and 4 MiB of
+decoded pixels, with at most two clips during replacement. When a large jump or
+long duration would exceed either limit, Helix samples fewer frames over the
+same duration, preserving the trail and its final opaque cursor.
 
 | Key | Description | Default |
 | --- | --- | --- |
 | `enabled` | Enable the graphics cursor and movement animation. | `false` |
 | `duration` | Animation duration in milliseconds, clamped to `16`–`1000`. | `120` |
+| `frame-rate` | Target animation rate in frames per second, clamped to `30`–`240`. | `60` |
 | `max-distance` | Maximum corner travel in terminal column widths, clamped to `1`–`256`. Farther jumps animate with a shorter stretch near the destination. | `40` |
 
 Distance is the straight-line distance in terminal column widths, calculated

@@ -35,6 +35,7 @@ it, add:
 [editor.cursor-smear]
 enabled = true
 duration = 120
+frame-rate = 144 # use 144 Hz on a high-refresh display
 max-distance = 40
 ```
 
@@ -42,6 +43,7 @@ max-distance = 40
 | --- | --- | --- |
 | `enabled` | Enable the graphics cursor and movement animation. | `false` |
 | `duration` | Animation duration in milliseconds, clamped to `16`–`1000`. | `120` |
+| `frame-rate` | Target animation rate in frames per second, clamped to `30`–`240`. | `60` |
 | `max-distance` | Maximum corner travel in terminal column widths, clamped to `1`–`256`. Farther jumps animate with a shorter stretch near the destination. | `40` |
 
 Distance is measured in terminal column widths using the actual pixel dimensions
@@ -49,14 +51,14 @@ of terminal cells. Options you omit retain their defaults. Cursor jumps animate
 even when they scroll the target into view. Scrolling without moving the cursor,
 view changes, mode changes, and popups reset the animation. Automatic key-prefix
 help pauses graphics and retains the cursor position for the completed command.
-Frames update about 60 times per second during movement and stop when the cursor
-settles.
+Frames stop when the cursor settles. Higher rates increase the number of
+frames Helix renders during movement.
 
 Ghostty 1.4.0 and newer play prepared clips using the terminal's animation
 support, without Helix frame timers. Kitty and older or unidentified Ghostty
 versions retain editor-driven frames. Detection uses `TERM_PROGRAM_VERSION`;
-development versions use the fallback. Clips have bounded decoded storage, so
-large jumps or long animations may use a shorter stretch.
+development versions use the fallback. For large jumps or long animations,
+Helix can sample fewer frames to fit each clip within 64 frames and 4 MiB.
 
 This requires terminal graphics support and available cell pixel dimensions.
 It is disabled inside tmux, GNU Screen, and Zellij, and in other terminals, where

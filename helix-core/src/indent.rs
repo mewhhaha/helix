@@ -1192,8 +1192,8 @@ fn containment_accounting<'a>(
 }
 
 /// The indent level (in the host document) of the first content line of the
-/// injection layer that `byte_pos` belongs to (i.e. where the embedded code
-/// begins). Used to offset an injection's own (0-based) indentation.
+/// injection region that contains `byte_pos`. A layer can cover multiple
+/// regions, each with its own indentation.
 fn injection_base_level(
     syntax: &Syntax,
     text: RopeSlice,
@@ -1201,36 +1201,23 @@ fn injection_base_level(
     tab_width: usize,
     indent_width: usize,
 ) -> usize {
-    let layer = syntax.layer_for_byte_range(byte_pos, byte_pos);
-    // A content line of the injection is one whose first non-whitespace char
-    // belongs to this layer (the opening `<script>` line does not — its first
-    // token is host markup).
-    let in_layer = |line: usize| match text.line(line).first_non_whitespace_char() {
-        Some(fnw) => {
-            let b = text.char_to_byte(text.line_to_char(line) + fnw) as u32;
-            syntax.layer_for_byte_range(b, b) == layer
-        }
-        None => false,
-    };
-    let bl = text.byte_to_line(byte_pos as usize);
-    let first = if in_layer(bl) {
-        // Inside the injection: walk back to its first content line.
-        let mut f = bl;
-        while f > 0 && in_layer(f - 1) {
-            f -= 1;
-        }
-        f
-    } else {
-        // Typing the first content line from the host boundary (e.g. just after
-        // `<script>`): the injection begins on a following line.
-        let total = text.len_lines();
-        let mut f = bl + 1;
-        while f + 1 < total && !in_layer(f) {
-            f += 1;
-        }
-        f
-    };
-    indent_level_for_line(text.line(first), tab_width, indent_width)
+    let region = syntax
+        .layers_for_byte_range(byte_pos, byte_pos)
+        .filter_map(|layer| syntax.layer(layer).injection_at_byte_idx(byte_pos))
+        .last();
+    let first_byte = region
+        .and_then(|injection| {
+            let start = injection.range.start as usize;
+            let content = text.byte_slice(start..injection.range.end as usize);
+            let first = content.first_non_whitespace_char()?;
+            Some(start + content.char_to_byte(first))
+        })
+        .unwrap_or(byte_pos as usize);
+    indent_level_for_line(
+        text.line(text.byte_to_line(first_byte)),
+        tab_width,
+        indent_width,
+    )
 }
 
 /// Whether the token at `byte_pos` (expected to be the first token on its line)

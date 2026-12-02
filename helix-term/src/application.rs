@@ -36,7 +36,7 @@ use crate::{
     ui::{self, overlay::overlaid},
 };
 
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use std::{
     io::{stdin, IsTerminal},
     path::Path,
@@ -47,15 +47,26 @@ use std::{
 type CursorSmearIdentity = (ViewId, DocumentId, ViewPosition, helix_view::document::Mode);
 type CursorSmearEditorIdentity = (ViewId, DocumentId, helix_view::document::Mode);
 
-const CURSOR_SMEAR_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-
 struct CursorSmearFrame {
     area: Rect,
     cell_size: CellSize,
     identity: CursorSmearIdentity,
     bounds: Rect,
     color: Color,
+    interval: Duration,
     next_frame: tokio::time::Instant,
+}
+
+impl CursorSmearFrame {
+    /// Keep the original frame phase, skipping deadlines missed during rendering.
+    fn deadline_after(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        if self.next_frame > now {
+            return self.next_frame;
+        }
+        let elapsed = now - self.next_frame;
+        let phase_ns = elapsed.as_nanos() % self.interval.as_nanos();
+        now + (self.interval - Duration::from_nanos(phase_ns as u64))
+    }
 }
 
 #[cfg_attr(windows, allow(unused_imports))]
@@ -88,10 +99,6 @@ type TerminalEvent = termina::Event;
 type TerminalEvent = crossterm::event::Event;
 
 type Terminal = tui::terminal::Terminal<TerminalBackend>;
-
-#[cfg(all(test, feature = "integration"))]
-#[path = "application/cursor_smear_tests.rs"]
-mod cursor_smear_tests;
 
 pub struct Application {
     compositor: Compositor,
@@ -378,11 +385,12 @@ impl Application {
                 self.cursor_smear_last_position = None;
             }
             self.cursor_smear_last_position = Some((identity, document_cursor));
+            let config = self.editor.config();
             let changed = self.cursor_smear.update(
                 pos,
                 bounds,
                 (identity.0, identity.1, identity.3),
-                &self.editor.config().cursor_smear,
+                &config.cursor_smear,
                 cell_size,
                 shape,
                 width_cells,
@@ -467,13 +475,23 @@ impl Application {
                 self.cursor_smear_frame = (graphics_drawn
                     && self.cursor_smear.settled_color.is_none()
                     && self.cursor_smear.is_active(now.into_std()))
-                .then_some(CursorSmearFrame {
-                    area,
-                    cell_size,
-                    identity,
-                    bounds,
-                    color,
-                    next_frame: now + CURSOR_SMEAR_FRAME_INTERVAL,
+                .then(|| {
+                    let fps = config.cursor_smear.frame_rate();
+                    let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+                    let next_frame = self
+                        .cursor_smear_frame
+                        .as_ref()
+                        .filter(|_| !changed)
+                        .map_or(now + interval, |frame| frame.deadline_after(now));
+                    CursorSmearFrame {
+                        area,
+                        cell_size,
+                        identity,
+                        bounds,
+                        color,
+                        interval,
+                        next_frame,
+                    }
                 });
             } else {
                 // Prefix help temporarily owns the screen. Keep the current
@@ -613,7 +631,7 @@ impl Application {
         }
         if self.cursor_smear.is_active(now.into_std()) {
             self.cursor_smear.settled_color = None;
-            frame.next_frame = now + CURSOR_SMEAR_FRAME_INTERVAL;
+            frame.next_frame = frame.deadline_after(now);
         } else {
             self.cursor_smear.settled_color = Some(frame.color);
             // The settled cursor remains visible, with no animation timer.
@@ -968,25 +986,9 @@ impl Application {
             }
         };
 
-        let doc = match self.editor.document_mut(doc_save_event.doc_id) {
-            None => {
-                warn!(
-                    "received document saved event for non-existent doc id: {}",
-                    doc_save_event.doc_id
-                );
-
-                return;
-            }
-            Some(doc) => doc,
-        };
-
-        debug!(
-            "document {:?} saved with revision {}",
-            doc.path(),
-            doc_save_event.revision
-        );
-
-        doc.set_last_saved_revision(doc_save_event.revision, doc_save_event.save_time);
+        if !self.editor.complete_document_save(&doc_save_event) {
+            return;
+        }
 
         let lines = doc_save_event.text.len_lines();
         let size = doc_save_event.text.len_bytes();
@@ -1018,8 +1020,6 @@ impl Application {
             Size::HumanReadable(size, SUFFIX[i])
         };
 
-        self.editor
-            .set_doc_path_after_save(doc_save_event.doc_id, &doc_save_event.path);
         // TODO: fix being overwritten by lsp
         self.editor.set_status(format!(
             "'{}' written, {lines}L {size}",
@@ -1856,3 +1856,7 @@ impl ui::menu::Item for lsp::MessageActionItem {
         self.title.as_str().into()
     }
 }
+
+#[cfg(all(test, feature = "integration"))]
+#[path = "application/cursor_smear_tests.rs"]
+mod cursor_smear_tests;

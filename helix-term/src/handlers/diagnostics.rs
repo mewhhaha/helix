@@ -17,7 +17,7 @@ use helix_view::events::{
 use helix_view::handlers::diagnostics::DiagnosticEvent;
 use helix_view::handlers::lsp::{PullAllDocumentsDiagnosticsEvent, PullDiagnosticsEvent};
 use helix_view::handlers::Handlers;
-use helix_view::{DocumentId, Editor};
+use helix_view::{Document, DocumentId, Editor};
 
 use crate::events::OnModeSwitch;
 use crate::job;
@@ -51,7 +51,7 @@ pub(super) fn register_hooks(handlers: &Handlers) {
             let document_id = event.doc.id();
             send_blocking(&tx, PullDiagnosticsEvent { document_id });
 
-            let inter_file_dependencies_language_servers = event
+            let inter_file_servers: HashSet<_> = event
                 .doc
                 .language_servers_with_feature(LanguageServerFeature::PullDiagnostics)
                 .filter(|language_server| {
@@ -72,12 +72,14 @@ pub(super) fn register_hooks(handlers: &Handlers) {
                 .map(|language_server| language_server.id())
                 .collect();
 
-            send_blocking(
-                &tx_all_documents,
-                PullAllDocumentsDiagnosticsEvent {
-                    language_servers: inter_file_dependencies_language_servers,
-                },
-            );
+            if !inter_file_servers.is_empty() {
+                send_blocking(
+                    &tx_all_documents,
+                    PullAllDocumentsDiagnosticsEvent {
+                        language_servers: inter_file_servers,
+                    },
+                );
+            }
         }
         Ok(())
     });
@@ -137,42 +139,34 @@ impl helix_event::AsyncHook for PullAllDocumentsDiagnosticHandler {
     fn handle_event(
         &mut self,
         event: Self::Event,
-        _timeout: Option<tokio::time::Instant>,
+        timeout: Option<tokio::time::Instant>,
     ) -> Option<tokio::time::Instant> {
-        self.language_servers.extend(&event.language_servers);
+        if event.language_servers.is_empty() {
+            return timeout;
+        }
+        self.language_servers.extend(event.language_servers);
         Some(Instant::now() + Duration::from_secs(1))
     }
 
     fn finish_debounce(&mut self) {
         let language_servers = mem::take(&mut self.language_servers);
+        if language_servers.is_empty() {
+            return;
+        }
         job::dispatch_blocking(move |editor, _| {
-            let documents: Vec<_> = editor.documents.keys().copied().collect();
-
-            for document in documents {
-                request_document_diagnostics_for_language_severs(
-                    editor,
-                    document,
-                    language_servers.clone(),
-                );
+            for doc in editor.documents_mut() {
+                request_diagnostics(doc, Some(&language_servers));
             }
         })
     }
 }
 
-fn request_document_diagnostics_for_language_severs(
-    editor: &mut Editor,
-    doc_id: DocumentId,
-    language_servers: HashSet<LanguageServerId>,
-) {
-    let Some(doc) = editor.document_mut(doc_id) else {
-        return;
-    };
-
-    let cancel = doc.pull_diagnostic_controller.restart();
-
-    let mut futures: FuturesUnordered<_> = language_servers
-        .iter()
-        .filter_map(|x| doc.language_servers().find(|y| &y.id() == x))
+fn request_diagnostics(doc: &mut Document, servers: Option<&HashSet<LanguageServerId>>) {
+    let Some(uri) = doc.uri() else { return };
+    let mut seen = HashSet::new();
+    let mut futures: FuturesUnordered<_> = doc
+        .language_servers_with_feature(LanguageServerFeature::PullDiagnostics)
+        .filter(|ls| servers.is_none_or(|ids| ids.contains(&ls.id())) && seen.insert(ls.id()))
         .filter_map(|language_server| {
             let language_server_id = language_server.id();
             let future = language_server.text_document_diagnostic(
@@ -199,12 +193,11 @@ fn request_document_diagnostics_for_language_severs(
                 server_id: language_server_id,
                 identifier,
             };
-            let uri = doc.uri()?;
 
             Some(async move {
                 let result = future.await;
 
-                (result, provider, uri)
+                (result, provider)
             })
         })
         .collect();
@@ -213,17 +206,27 @@ fn request_document_diagnostics_for_language_severs(
         return;
     }
 
+    let doc_id = doc.id();
+    let version = doc.version();
+    let cancel = doc.pull_diagnostic_controller.restart();
     tokio::spawn(async move {
         let mut retry_language_servers = HashSet::new();
         loop {
             match cancelable_future(futures.next(), &cancel).await {
-                Some(Some((Ok(result), provider, uri))) => {
+                Some(Some((Ok(result), provider))) => {
+                    let cancel = cancel.clone();
+                    let uri = uri.clone();
                     job::dispatch(move |editor, _| {
-                        handle_pull_diagnostics_response(editor, result, provider, uri, doc_id);
+                        if editor
+                            .document(doc_id)
+                            .is_some_and(|doc| response_is_current(doc, version, &uri, &cancel))
+                        {
+                            handle_pull_diagnostics_response(editor, result, provider, uri, doc_id);
+                        }
                     })
                     .await;
                 }
-                Some(Some((Err(err), DiagnosticProvider::Lsp { server_id, .. }, _))) => {
+                Some(Some((Err(err), DiagnosticProvider::Lsp { server_id, .. }))) => {
                     let parsed_cancellation_data = if let helix_lsp::Error::Rpc(error) = err {
                         error.data.and_then(|data| {
                             serde_json::from_value::<lsp::DiagnosticServerCancellationData>(data)
@@ -247,11 +250,11 @@ fn request_document_diagnostics_for_language_severs(
             tokio::time::sleep(Duration::from_millis(500)).await;
 
             job::dispatch(move |editor, _| {
-                request_document_diagnostics_for_language_severs(
-                    editor,
-                    doc_id,
-                    retry_language_servers,
-                );
+                if let Some(doc) = editor.document_mut(doc_id) {
+                    if response_is_current(doc, version, &uri, &cancel) {
+                        request_diagnostics(doc, Some(&retry_language_servers));
+                    }
+                }
             })
             .await;
         }
@@ -262,28 +265,25 @@ pub fn request_all_document_diagnostics_for_language_server(
     editor: &mut Editor,
     server_id: LanguageServerId,
 ) {
-    let doc_ids: Vec<_> = editor
-        .documents
-        .values()
-        .filter(|doc| doc.supports_language_server(server_id))
-        .map(|doc| doc.id())
-        .collect();
-    for doc_id in doc_ids {
-        request_document_diagnostics(editor, doc_id);
+    let servers = HashSet::from([server_id]);
+    for doc in editor.documents_mut() {
+        request_diagnostics(doc, Some(&servers));
     }
 }
 
 pub fn request_document_diagnostics(editor: &mut Editor, doc_id: DocumentId) {
-    let Some(doc) = editor.document(doc_id) else {
-        return;
-    };
+    if let Some(doc) = editor.document_mut(doc_id) {
+        request_diagnostics(doc, None);
+    }
+}
 
-    let language_servers = doc
-        .language_servers_with_feature(LanguageServerFeature::PullDiagnostics)
-        .map(|language_servers| language_servers.id())
-        .collect();
-
-    request_document_diagnostics_for_language_severs(editor, doc_id, language_servers);
+fn response_is_current(
+    doc: &Document,
+    version: i32,
+    uri: &Uri,
+    cancel: &helix_event::TaskHandle,
+) -> bool {
+    !cancel.is_canceled() && doc.version() == version && doc.path() == uri.as_path()
 }
 
 fn handle_pull_diagnostics_response(
@@ -327,4 +327,58 @@ fn handle_pull_diagnostics_response(
         }
         lsp::DocumentDiagnosticReportResult::Partial(_) => {}
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arc_swap::ArcSwap;
+    use helix_core::{syntax, Rope, Transaction};
+    use helix_view::{editor::Config, ViewId};
+    use std::sync::Arc;
+
+    fn document() -> Document {
+        let mut doc = Document::from(
+            Rope::from_str("text"),
+            None,
+            Arc::new(ArcSwap::from_pointee(Config::default())),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        doc.set_path(Some(&std::env::temp_dir().join("pull-diagnostics.rs")));
+        doc.ensure_view_init(ViewId::default());
+        doc
+    }
+
+    #[tokio::test]
+    async fn inapplicable_refresh_preserves_in_flight_request() {
+        let mut doc = document();
+        let pending = doc.pull_diagnostic_controller.restart();
+        for servers in [HashSet::new(), HashSet::from([LanguageServerId::default()])] {
+            request_diagnostics(&mut doc, Some(&servers));
+            assert!(!pending.is_canceled());
+        }
+        request_diagnostics(&mut doc, None);
+        assert!(!pending.is_canceled());
+    }
+
+    #[tokio::test]
+    async fn queued_response_requires_live_generation_version_and_path() {
+        let mut doc = document();
+        let version = doc.version();
+        let uri = doc.uri().unwrap();
+        let old = doc.pull_diagnostic_controller.restart();
+        let current = doc.pull_diagnostic_controller.restart();
+        assert!(!response_is_current(&doc, version, &uri, &old));
+        assert!(response_is_current(&doc, version, &uri, &current));
+
+        // Use an independent live handle to exercise the other two checks.
+        let mut controller = helix_event::TaskController::new();
+        let live = controller.restart();
+        let edit = Transaction::change(doc.text(), [(0, 0, Some("x".into()))].into_iter());
+        doc.apply(&edit, ViewId::default());
+        assert!(!response_is_current(&doc, version, &uri, &live));
+        let version = doc.version();
+        doc.set_path(Some(&std::env::temp_dir().join("other-diagnostics.rs")));
+        assert!(!response_is_current(&doc, version, &uri, &live));
+    }
 }

@@ -210,3 +210,45 @@ fn test_treesitter_indent(
         }
     }
 }
+
+#[test]
+fn test_injected_indent_uses_the_containing_script_region() {
+    let loader = helix_core::config::default_lang_loader();
+    let html = loader.language_for_name("html").unwrap();
+    let javascript = loader.language_for_name("javascript").unwrap();
+    let query = loader.indent_query(html).unwrap();
+    let indent_style = IndentStyle::Spaces(2);
+
+    for (source, marker, expected) in [
+        ("  <script>let x = 1;</script>", "let", "  "),
+        (
+            "<script>\n\n  function f() {\n    function g() {\n\n      run();\n    }\n  }\n</script>",
+            "run",
+            "      ",
+        ),
+        (
+            "<script>\n  first();\n</script><script>\n\n    second();\n</script>",
+            "second",
+            "    ",
+        ),
+    ] {
+        let text = ropey::RopeSlice::from(source);
+        let byte = source.find(marker).unwrap();
+        let syntax = Syntax::new(text, html, &loader).unwrap();
+        let layer = syntax.layer_for_byte_range(byte as u32, byte as u32);
+        assert_eq!(syntax.layer(layer).language, javascript);
+        let indent = treesitter_indent_for_pos(
+            query,
+            &syntax,
+            &loader,
+            4,
+            2,
+            text,
+            text.byte_to_line(byte),
+            text.byte_to_char(byte),
+            false,
+        )
+        .unwrap();
+        assert_eq!(indent.to_string(&indent_style, 4), expected, "{source}");
+    }
+}

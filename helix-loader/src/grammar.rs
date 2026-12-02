@@ -1,9 +1,10 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -525,20 +526,29 @@ fn build_grammar(grammar: GrammarConfiguration, target: Option<&str>) -> Result<
         ));
     };
 
+    let grammar_dir = grammar_dir.canonicalize()?;
     let path = match &grammar.source {
         GrammarSource::Git {
             subpath: Some(subpath),
             ..
         } => grammar_dir.join(subpath),
-        _ => grammar_dir,
+        _ => grammar_dir.clone(),
     }
     .join("src");
 
-    build_tree_sitter_library(&path, grammar, target)
+    // A local source may point straight to a dialect subdirectory, e.g.
+    // typescript/ with a scanner that includes ../../common/scanner.h.
+    let header_root = if matches!(&grammar.source, GrammarSource::Local { .. }) {
+        grammar_dir.parent().unwrap_or(&grammar_dir)
+    } else {
+        &grammar_dir
+    };
+    build_tree_sitter_library(&path, header_root, grammar, target)
 }
 
 fn build_tree_sitter_library(
     src_path: &Path,
+    grammar_dir: &Path,
     grammar: GrammarConfiguration,
     target: Option<&str>,
 ) -> Result<BuildStatus> {
@@ -563,43 +573,23 @@ fn build_tree_sitter_library(
     let mut library_path = parser_lib_path.join(&grammar.grammar_id);
     library_path.set_extension(DYLIB_EXTENSION);
 
-    // if we are running inside a buildscript emit cargo metadata
-    // to detect if we are running from a buildscript check some env variables
-    // that cargo only sets for build scripts
-    if std::env::var("OUT_DIR").is_ok() && std::env::var("CARGO").is_ok() {
-        if let Some(scanner_path) = scanner_path.as_ref().and_then(|path| path.to_str()) {
-            println!("cargo:rerun-if-changed={scanner_path}");
-        }
-        if let Some(parser_path) = parser_path.to_str() {
-            println!("cargo:rerun-if-changed={parser_path}");
-        }
-    }
-
-    let recompile = needs_recompile(&library_path, &parser_path, scanner_path.as_ref())
-        .context("Failed to compare source and binary timestamps")?;
-
-    if !recompile {
-        return Ok(BuildStatus::AlreadyBuilt);
-    }
-
+    let target = target.unwrap_or(BUILD_TARGET);
+    let inputs = grammar_inputs(src_path, grammar_dir, &parser_path, scanner_path.as_deref())?;
     let mut config = cc::Build::new();
     config
         .cpp(true)
         .opt_level(3)
-        .cargo_metadata(false)
+        .cargo_metadata(in_build_script())
         .host(BUILD_TARGET)
-        .target(target.unwrap_or(BUILD_TARGET));
-    let compiler = config.get_compiler();
-    let mut command = Command::new(compiler.path());
-    command.current_dir(src_path);
-    for (key, value) in compiler.env() {
-        command.env(key, value);
-    }
-
-    command.args(compiler.args());
-    // used to delay dropping the temporary object file until after the compilation is complete
-    let _path_guard;
-
+        .target(target);
+    let compiler = config.try_get_compiler()?;
+    let make_command = || {
+        let mut command = compiler.to_command();
+        command.current_dir(src_path);
+        command
+    };
+    let mut command = make_command();
+    let mut scanner_compile = None;
     if compiler.is_like_msvc() {
         command
             .args(["/nologo", "/LD", "/I"])
@@ -610,12 +600,7 @@ fn build_tree_sitter_library(
             if scanner_path.extension() == Some("c".as_ref()) {
                 command.arg(scanner_path);
             } else {
-                let mut cpp_command = Command::new(compiler.path());
-                cpp_command.current_dir(src_path);
-                for (key, value) in compiler.env() {
-                    cpp_command.env(key, value);
-                }
-                cpp_command.args(compiler.args());
+                let mut cpp_command = make_command();
                 let object_file =
                     library_path.with_file_name(format!("{}_scanner.obj", &grammar.grammar_id));
                 cpp_command
@@ -626,24 +611,13 @@ fn build_tree_sitter_library(
                     .arg(format!("/Fo{}", object_file.display()))
                     .arg("/c")
                     .arg(scanner_path);
-                let output = cpp_command
-                    .output()
-                    .context("Failed to execute C++ compiler")?;
-
-                if !output.status.success() {
-                    return Err(anyhow!(
-                        "Parser compilation failed.\nStdout: {}\nStderr: {}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    ));
-                }
                 command.arg(&object_file);
-                _path_guard = TempPath::try_from_path(object_file).unwrap();
+                scanner_compile = Some((cpp_command, object_file));
             }
         }
 
         command
-            .arg(parser_path)
+            .arg(&parser_path)
             .arg("/link")
             .arg(format!("/out:{}", library_path.to_str().unwrap()));
     } else {
@@ -662,12 +636,7 @@ fn build_tree_sitter_library(
             if scanner_path.extension() == Some("c".as_ref()) {
                 command.arg("-xc").arg("-std=c11").arg(scanner_path);
             } else {
-                let mut cpp_command = Command::new(compiler.path());
-                cpp_command.current_dir(src_path);
-                for (key, value) in compiler.env() {
-                    cpp_command.env(key, value);
-                }
-                cpp_command.args(compiler.args());
+                let mut cpp_command = make_command();
                 let object_file =
                     library_path.with_file_name(format!("{}_scanner.o", &grammar.grammar_id));
 
@@ -683,22 +652,11 @@ fn build_tree_sitter_library(
                     .arg("-std=c++14")
                     .arg("-c")
                     .arg(scanner_path);
-                let output = cpp_command
-                    .output()
-                    .context("Failed to execute C++ compiler")?;
-                if !output.status.success() {
-                    return Err(anyhow!(
-                        "Parser compilation failed.\nStdout: {}\nStderr: {}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    ));
-                }
-
                 command.arg(&object_file);
-                _path_guard = TempPath::try_from_path(object_file).unwrap();
+                scanner_compile = Some((cpp_command, object_file));
             }
         }
-        command.arg("-xc").arg("-std=c11").arg(parser_path);
+        command.arg("-xc").arg("-std=c11").arg(&parser_path);
         if cfg!(all(
             unix,
             not(any(target_os = "macos", target_os = "illumos"))
@@ -707,42 +665,192 @@ fn build_tree_sitter_library(
         }
     }
 
+    let stamp = build_stamp(
+        target,
+        &inputs,
+        scanner_compile.iter().map(|(cmd, _)| cmd).chain([&command]),
+    )?;
+    let stamp_path = library_path.with_extension("stamp");
+    if !needs_recompile(&library_path, &stamp_path, &stamp)? {
+        return Ok(BuildStatus::AlreadyBuilt);
+    }
+    // Serialize writes to the shared library, object file and stamp across
+    // simultaneous build-script and CLI invocations (possibly for different targets).
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(library_path.with_extension("build-lock"))?;
+    lock.lock()?;
+    if !needs_recompile(&library_path, &stamp_path, &stamp)? {
+        return Ok(BuildStatus::AlreadyBuilt);
+    }
+    // A failed linker can leave a partial library. Invalidate the previous
+    // stamp before touching its output.
+    match fs::remove_file(&stamp_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        result => result?,
+    }
+    let _object = if let Some((mut cpp_command, object_file)) = scanner_compile {
+        let guard = TempPath::try_from_path(object_file)?;
+        run_compiler(&mut cpp_command)?;
+        Some(guard)
+    } else {
+        None
+    };
+    run_compiler(&mut command)?;
+    let mut file = tempfile::NamedTempFile::new_in(&parser_lib_path)?;
+    file.write_all(&stamp)?;
+    file.persist(stamp_path)?;
+    Ok(BuildStatus::Built)
+}
+
+fn run_compiler(command: &mut Command) -> Result<()> {
     let output = command
         .output()
         .context("Failed to execute C/C++ compiler")?;
     if !output.status.success() {
-        return Err(anyhow!(
+        bail!(
             "Parser compilation failed.\nStdout: {}\nStderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        ));
+        );
     }
-
-    Ok(BuildStatus::Built)
+    Ok(())
 }
 
-fn needs_recompile(
-    lib_path: &Path,
-    parser_c_path: &Path,
-    scanner_path: Option<&PathBuf>,
-) -> Result<bool> {
-    if !lib_path.exists() {
-        return Ok(true);
-    }
-    let lib_mtime = mtime(lib_path)?;
-    if mtime(parser_c_path)? > lib_mtime {
-        return Ok(true);
-    }
-    if let Some(scanner_path) = scanner_path {
-        if mtime(scanner_path)? > lib_mtime {
-            return Ok(true);
+fn in_build_script() -> bool {
+    std::env::var_os("OUT_DIR").is_some() && std::env::var_os("CARGO").is_some()
+}
+
+fn grammar_inputs(
+    src: &Path,
+    grammar_dir: &Path,
+    parser: &Path,
+    scanner: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut files = vec![parser.to_owned()];
+    files.extend(scanner.map(Path::to_owned));
+    let mut dirs = vec![src.to_owned()];
+    for parent in src.ancestors().skip(1) {
+        let common = parent.join("common");
+        if common.is_dir() {
+            dirs.push(common);
+        }
+        if parent == grammar_dir {
+            break;
         }
     }
-    Ok(false)
+    let build_script = in_build_script();
+    let mut visited = HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        // Follow shared header directories while avoiding symlink cycles.
+        if !visited.insert(dir.canonicalize()?) {
+            continue;
+        }
+        if build_script {
+            println!("cargo:rerun-if-changed={}", dir.display());
+        }
+        let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "h") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
-fn mtime(path: &Path) -> Result<SystemTime> {
-    Ok(fs::metadata(path)?.modified()?)
+fn build_stamp<'a>(
+    target: &str,
+    inputs: &[PathBuf],
+    commands: impl IntoIterator<Item = &'a Command>,
+) -> Result<Vec<u8>> {
+    fn field(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    let mut hash = Sha256::new();
+    for command in commands {
+        field(&mut hash, b"command");
+        field(&mut hash, command.get_program().as_encoded_bytes());
+        // A compiler selected through PATH may change without any flag changes.
+        if let Ok(executable) = helix_stdx::env::which(command.get_program()) {
+            field(&mut hash, executable.as_os_str().as_encoded_bytes());
+            let metadata = executable.metadata()?;
+            hash.update(metadata.len().to_le_bytes());
+            if let Ok(elapsed) = metadata.modified()?.duration_since(std::time::UNIX_EPOCH) {
+                hash.update(elapsed.as_nanos().to_le_bytes());
+            }
+        }
+        for arg in command.get_args() {
+            field(&mut hash, arg.as_encoded_bytes());
+        }
+        field(&mut hash, b"environment");
+        for (key, value) in command.get_envs() {
+            field(&mut hash, key.as_encoded_bytes());
+            if let Some(value) = value {
+                field(&mut hash, value.as_encoded_bytes());
+            }
+        }
+    }
+    for key in [
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "INCLUDE",
+        "LIB",
+        "CL",
+        "_CL_",
+        "LINK",
+    ] {
+        if in_build_script() {
+            println!("cargo:rerun-if-env-changed={key}");
+        }
+        if let Some(value) = std::env::var_os(key) {
+            field(&mut hash, key.as_bytes());
+            field(&mut hash, value.as_encoded_bytes());
+        }
+    }
+    let mut buffer = [0; 32 * 1024];
+    for input in inputs {
+        field(&mut hash, input.as_os_str().as_encoded_bytes());
+        let mut file = fs::File::open(input)
+            .with_context(|| format!("Cannot read grammar input {}", input.display()))?;
+        let mut content = Sha256::new();
+        loop {
+            let len = file.read(&mut buffer)?;
+            if len == 0 {
+                break;
+            }
+            content.update(&buffer[..len]);
+        }
+        hash.update(content.finalize());
+    }
+    let mut stamp = format!("v1 {target}\n").into_bytes();
+    for byte in hash.finalize() {
+        write!(stamp, "{byte:02x}")?;
+    }
+    Ok(stamp)
+}
+
+fn needs_recompile(lib_path: &Path, stamp_path: &Path, expected: &[u8]) -> Result<bool> {
+    if !lib_path.is_file() {
+        return Ok(true);
+    }
+    match fs::read(stamp_path) {
+        Ok(actual) => Ok(actual != expected),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Gives the contents of a file from a language's `runtime/queries/<lang>`
@@ -750,4 +858,64 @@ fn mtime(path: &Path) -> Result<SystemTime> {
 pub fn load_runtime_file(language: &str, filename: &str) -> Result<String, std::io::Error> {
     let path = crate::runtime_file(PathBuf::new().join("queries").join(language).join(filename));
     std::fs::read_to_string(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grammar_stamp_requires_library_target_flags_and_all_source_inputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let src = root.join("language/src");
+        fs::create_dir_all(src.join("tree_sitter"))?;
+        fs::create_dir(root.join("common"))?;
+        let parser = src.join("parser.c");
+        let scanner = src.join("scanner.cc");
+        let nested_header = src.join("tree_sitter/parser.h");
+        let common_header = root.join("common/scanner.h");
+        for file in [&parser, &scanner, &nested_header, &common_header] {
+            fs::write(file, "first")?;
+        }
+        let library = root.join("test.so");
+        let stamp_file = root.join("test.stamp");
+        let stamp = |target: &str, flag: &str| {
+            let inputs = grammar_inputs(&src, root, &parser, Some(&scanner))?;
+            let mut cmd = Command::new("c++");
+            cmd.arg(flag);
+            build_stamp(target, &inputs, [&cmd])
+        };
+        let original = stamp("host", "-O3")?;
+        fs::write(&library, "library")?;
+        assert!(needs_recompile(&library, &stamp_file, &original)?);
+        fs::write(&stamp_file, &original)?;
+        assert!(!needs_recompile(
+            &library,
+            &stamp_file,
+            &stamp("host", "-O3")?
+        )?);
+        assert!(needs_recompile(
+            &library,
+            &stamp_file,
+            &stamp("other", "-O3")?
+        )?);
+        assert!(needs_recompile(
+            &library,
+            &stamp_file,
+            &stamp("host", "-O0")?
+        )?);
+        for file in [&common_header, &nested_header, &parser, &scanner] {
+            fs::write(file, "other")?;
+            assert!(needs_recompile(
+                &library,
+                &stamp_file,
+                &stamp("host", "-O3")?
+            )?);
+            fs::write(file, "first")?;
+        }
+        fs::remove_file(&library)?;
+        assert!(needs_recompile(&library, &stamp_file, &original)?);
+        Ok(())
+    }
 }

@@ -243,6 +243,39 @@ async fn pixel_frames_preserve_text_redraw_requests_and_settle_without_a_timer(
 }
 
 #[tokio::test]
+async fn editor_frames_follow_the_configured_clock_and_skip_missed_ticks() -> anyhow::Result<()> {
+    let mut app = application(1000, true).await?;
+    for fps in [60, 120, 144] {
+        let mut config = (*app.editor.config()).clone();
+        config.cursor_smear.frame_rate = fps;
+        app.handle_config_events(ConfigEvent::Update(Box::new(config)));
+        set_selection(&mut app, Selection::point(0));
+        app.render().await;
+        set_selection(&mut app, Selection::point(12));
+        app.render().await;
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        let first = app.cursor_smear_frame.as_ref().unwrap().next_frame;
+        let metrics = app.terminal.backend().window_metrics()?;
+        app.paint_cursor_smear(first + Duration::from_millis(2), metrics);
+        assert_eq!(
+            app.cursor_smear_frame.as_ref().unwrap().next_frame,
+            first + interval
+        );
+        app.paint_cursor_smear(first + interval * 3 + Duration::from_millis(1), metrics);
+        assert_eq!(
+            app.cursor_smear_frame.as_ref().unwrap().next_frame,
+            first + interval * 4
+        );
+        app.paint_cursor_smear(first + Duration::from_secs(1), metrics);
+        assert!(app.cursor_smear_frame.is_none());
+        let image = app.terminal.backend().cursor_image().unwrap();
+        assert!(image.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    }
+    assert!(app.close().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn animation_ticks_do_not_postpone_editor_idle() -> anyhow::Result<()> {
     let mut app = moving_cursor(1000).await?;
     let before = app.terminal.backend().graphics_frame_count();

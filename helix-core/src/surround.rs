@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::{fmt::Display, iter};
 
 use crate::{
     graphemes::next_grapheme_boundary,
@@ -7,7 +7,9 @@ use crate::{
         is_open_bracket,
     },
     movement::Direction,
-    search, Range, Selection, Syntax,
+    search,
+    tree_sitter::Node,
+    Range, Selection, Syntax,
 };
 use ropey::RopeSlice;
 
@@ -174,6 +176,17 @@ pub fn find_nth_pairs_pos(
     let (open, close) = get_pair(ch);
     let pos = range.cursor(text);
 
+    if match_brackets::PAIRS.contains(&(open, close)) {
+        if let Some(pair) =
+            syntax.and_then(|syntax| find_structural_pair(syntax, text, pos, open, close, n))
+        {
+            return pair.map(|(left, right)| match range.direction() {
+                Direction::Forward => (left, right),
+                Direction::Backward => (right, left),
+            });
+        }
+    }
+
     let (open, close) = if open == close {
         if Some(open) == text.get_char(pos) {
             // Cursor is directly on match character for which the opening and closing pairs are the same. For instance: ", ', `
@@ -212,6 +225,135 @@ pub fn find_nth_pairs_pos(
         Direction::Forward => Option::zip(open, close).ok_or(Error::PairNotFound),
         Direction::Backward => Option::zip(close, open).ok_or(Error::PairNotFound),
     }
+}
+
+// None allows a text search when the grammar has no enclosing pair of this kind.
+// Once a structural pair is found, a count must only step through structural pairs.
+fn find_structural_pair(
+    syntax: &Syntax,
+    text: RopeSlice,
+    pos: usize,
+    open: char,
+    close: char,
+    n: usize,
+) -> Option<Result<(usize, usize)>> {
+    const SIBLING_SCAN_LIMIT: usize = 64;
+
+    let start = text.char_to_byte(pos) as u32;
+    let end = text.char_to_byte(pos + 1) as u32;
+    let delimiter = |node: &Node<'_>, ch: char, allow_named_leaf: bool| {
+        if (node.is_named() && !(allow_named_leaf && node.child_count() == 0))
+            || node.byte_range().len() != ch.len_utf8()
+        {
+            return None;
+        }
+        let char_pos = text.try_byte_to_char(node.start_byte() as usize).ok()?;
+        (text.get_char(char_pos) == Some(ch)).then_some(char_pos)
+    };
+    let enclosing = |left, right| (left <= pos && pos <= right).then_some((left, right));
+
+    let scan_siblings = |node: Option<Node<'_>>, forward: bool| -> Option<usize> {
+        let advance = if forward {
+            Node::next_sibling
+        } else {
+            Node::prev_sibling
+        };
+        let (nest, target) = if forward {
+            (open, close)
+        } else {
+            (close, open)
+        };
+        let mut depth = 0usize;
+        iter::successors(node, advance)
+            .take(SIBLING_SCAN_LIMIT)
+            .find_map(|sibling| {
+                if let Some(target_pos) = delimiter(&sibling, target, false) {
+                    if depth == 0 {
+                        return Some(target_pos);
+                    }
+                    depth -= 1;
+                } else if delimiter(&sibling, nest, false).is_some() {
+                    depth += 1;
+                }
+                None
+            })
+    };
+
+    let sibling_pair = |parent: &Node<'_>, child: Option<&Node<'_>>| -> Option<(usize, usize)> {
+        if open == close {
+            return None;
+        }
+        let (left_start, right_start) = match child {
+            Some(child) => {
+                if let Some(left) = delimiter(child, open, false) {
+                    let right = scan_siblings(child.next_sibling(), true)?;
+                    return enclosing(left, right);
+                }
+                if let Some(right) = delimiter(child, close, false) {
+                    let left = scan_siblings(child.prev_sibling(), false)?;
+                    return enclosing(left, right);
+                }
+                (child.prev_sibling(), child.next_sibling())
+            }
+            None => {
+                // Cursor sits on trivia/whitespace directly inside `parent`, between its children.
+                let mut cursor = parent.walk();
+                cursor.goto_first_child_for_byte(start)?;
+                let right_node = cursor.node();
+                (right_node.prev_sibling(), Some(right_node))
+            }
+        };
+        let left = scan_siblings(left_start, false)?;
+        let right = scan_siblings(right_start, true)?;
+        enclosing(left, right)
+    };
+
+    let target_count = n.max(1);
+    let layers: Vec<_> = syntax.layers_for_byte_range(start, end).collect();
+    let mut pairs = Vec::new();
+    for layer in layers.into_iter().rev() {
+        let Some(tree) = syntax.layer(layer).tree() else {
+            continue;
+        };
+        let Some(mut node) = tree.root_node().descendant_for_byte_range(start, end) else {
+            continue;
+        };
+        let mut child: Option<Node<'_>> = None;
+        loop {
+            if node.child_count() >= 2 && node.kind() != "ERROR" {
+                let candidate = if node.is_named() {
+                    node.child(0)
+                        .zip(node.child(node.child_count() - 1))
+                        .and_then(|(first, last)| {
+                            Some((
+                                delimiter(&first, open, true)?,
+                                delimiter(&last, close, true)?,
+                            ))
+                        })
+                        .and_then(|(left, right)| enclosing(left, right))
+                } else {
+                    None
+                }
+                .or_else(|| sibling_pair(&node, child.as_ref()));
+
+                if let Some(pair) = candidate {
+                    if !pairs.contains(&pair) {
+                        pairs.push(pair);
+                        if pairs.len() == target_count {
+                            return Some(Ok(pair));
+                        }
+                    }
+                }
+            }
+            let Some(parent) = node.parent() else {
+                break;
+            };
+            child = Some(node);
+            node = parent;
+        }
+    }
+
+    (!pairs.is_empty()).then_some(Err(Error::PairNotFound))
 }
 
 fn find_nth_open_pair(
@@ -336,6 +478,124 @@ mod test {
 
     use ropey::Rope;
     use smallvec::SmallVec;
+
+    fn rust_syntax(text: RopeSlice) -> Syntax {
+        let loader = crate::config::default_lang_loader();
+        let rust = loader.language_for_name("rust").unwrap();
+        Syntax::new(text, rust, &loader).unwrap()
+    }
+
+    #[test]
+    fn explicit_surround_ignores_delimiters_in_strings_and_comments() {
+        let source = r#"fn f() { call(")"); call(/* ) */ value); }"#;
+        let text = RopeSlice::from(source);
+        let syntax = rust_syntax(text);
+        let string = source.find('"').unwrap();
+        let comment = source.find("/*").unwrap();
+        let selection = Selection::new(
+            smallvec::smallvec![Range::point(string), Range::point(comment)],
+            0,
+        );
+        let first = source.find("call(").unwrap() + "call".len();
+        let second = source.rfind("call(").unwrap() + "call".len();
+        let first_close = source.find(");").unwrap();
+        let second_close = source.rfind(");").unwrap();
+
+        assert_eq!(
+            get_surround_pos(Some(&syntax), text, &selection, Some('('), 1).unwrap(),
+            [first, first_close, second, second_close]
+        );
+
+        // With no syntax the existing character search still applies.
+        assert_eq!(
+            find_nth_pairs_pos(None, text, '(', Range::point(string), 1),
+            Ok((first, string + 1))
+        );
+    }
+
+    #[test]
+    fn explicit_surround_counts_only_matching_structural_pairs() {
+        let source = r#"fn f() { outer([inner(")")]); }"#;
+        let text = RopeSlice::from(source);
+        let syntax = rust_syntax(text);
+        let cursor = Range::point(source.find('"').unwrap());
+        let outer = source.find("outer(").unwrap() + "outer".len();
+        let outer_close = source.rfind(");").unwrap();
+        assert_eq!(
+            find_nth_pairs_pos(Some(&syntax), text, ')', cursor, 2),
+            Ok((outer, outer_close))
+        );
+        assert_eq!(
+            find_nth_pairs_pos(Some(&syntax), text, '(', cursor, 3),
+            Err(Error::PairNotFound)
+        );
+    }
+
+    #[test]
+    fn explicit_surround_falls_back_when_the_grammar_has_no_pair() {
+        let source = "// (plain text)\n";
+        let text = RopeSlice::from(source);
+        let syntax = rust_syntax(text);
+        assert_eq!(
+            find_nth_pairs_pos(Some(&syntax), text, '(', Range::point(5), 1),
+            Ok((3, 14))
+        );
+    }
+
+    #[test]
+    fn explicit_surround_matches_sibling_delimiters() {
+        let source = "void f() { for (i = 0; /* ) */ i < 5; i++) {} }";
+        let text = RopeSlice::from(source);
+        let loader = crate::config::default_lang_loader();
+        let c = loader.language_for_name("c").unwrap();
+        let syntax = Syntax::new(text, c, &loader).unwrap();
+        let expected = Ok((source.find("(i").unwrap(), source.rfind(')').unwrap()));
+        for cursor_pos in [
+            source.find("/*").unwrap(),
+            source.find(") */").unwrap(),
+            source.find(" /*").unwrap(),
+            source.find("(i").unwrap(),
+            source.rfind(')').unwrap(),
+        ] {
+            assert_eq!(
+                find_nth_pairs_pos(Some(&syntax), text, '(', Range::point(cursor_pos), 1),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_surround_handles_whitespace_and_injections() {
+        let source = r#"fn f() { outer(inner( /* ) */ )); foo!(bar(1)); }"#;
+        let text = RopeSlice::from(source);
+        let syntax = rust_syntax(text);
+
+        let inner_open = source.find("inner(").unwrap() + "inner".len();
+        let inner_close = source.find("));").unwrap();
+        let space_inside_inner = inner_open + 1;
+        assert_eq!(
+            find_nth_pairs_pos(
+                Some(&syntax),
+                text,
+                '(',
+                Range::point(space_inside_inner),
+                1
+            ),
+            Ok((inner_open, inner_close))
+        );
+
+        let macro_open = source.find("foo!(").unwrap() + "foo!".len();
+        let macro_close = source.rfind(");").unwrap();
+        let one_pos = source.find('1').unwrap();
+        assert_eq!(
+            find_nth_pairs_pos(Some(&syntax), text, '(', Range::point(one_pos), 2),
+            Ok((macro_open, macro_close))
+        );
+        assert_eq!(
+            find_nth_pairs_pos(Some(&syntax), text, '(', Range::point(one_pos), 3),
+            Err(Error::PairNotFound)
+        );
+    }
 
     #[test]
     fn test_get_surround_pos() {

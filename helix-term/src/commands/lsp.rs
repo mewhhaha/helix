@@ -1,6 +1,5 @@
 use futures_util::{stream::FuturesUnordered, FutureExt};
 use helix_lsp::{
-    block_on,
     lsp::{
         self, CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionTriggerKind,
         DiagnosticSeverity, NumberOrString,
@@ -1148,31 +1147,83 @@ pub fn hover(cx: &mut Context) {
     });
 }
 
-pub fn rename_symbol(cx: &mut Context) {
-    fn get_prefill_from_word_boundary(editor: &Editor) -> String {
-        let (view, doc) = current_ref!(editor);
-        let text = doc.text().slice(..);
-        let primary_selection = doc.selection(view.id).primary();
-        if primary_selection.len() > 1 {
-            primary_selection
-        } else {
-            use helix_core::textobject::{textobject_word, TextObject};
-            textobject_word(text, primary_selection, TextObject::Inside, 1, false)
-        }
-        .fragment(text)
-        .into()
+#[derive(Clone)]
+struct RenameTarget {
+    doc_id: DocumentId,
+    version: i32,
+    view_id: helix_view::ViewId,
+    selection: helix_core::Range,
+    identifier: lsp::TextDocumentIdentifier,
+    position: lsp::Position,
+    encoding: OffsetEncoding,
+    server_id: LanguageServerId,
+}
+
+impl RenameTarget {
+    fn capture(
+        doc: &Document,
+        view: &View,
+        server_id: LanguageServerId,
+        encoding: OffsetEncoding,
+    ) -> Option<Self> {
+        Some(Self {
+            doc_id: doc.id(),
+            version: doc.version(),
+            view_id: view.id,
+            selection: doc.selection(view.id).primary(),
+            identifier: lsp::TextDocumentIdentifier::new(doc.url()?),
+            position: doc.position(view.id, encoding),
+            encoding,
+            server_id,
+        })
     }
 
-    fn get_prefill_from_lsp_response(
-        editor: &Editor,
-        offset_encoding: OffsetEncoding,
+    fn document<'a>(&self, editor: &'a Editor) -> Option<&'a Document> {
+        editor.document(self.doc_id).filter(|doc| {
+            doc.version() == self.version && doc.url().as_ref() == Some(&self.identifier.uri)
+        })
+    }
+
+    fn focused_document<'a>(&self, editor: &'a Editor) -> Option<&'a Document> {
+        let view = editor.tree.try_get(editor.tree.focus)?;
+        if view.id != self.view_id || view.doc != self.doc_id {
+            return None;
+        }
+        self.document(editor)
+            .filter(|doc| doc.selection(view.id).primary() == self.selection)
+    }
+
+    fn prepared_document<'a>(
+        &self,
+        editor: &'a Editor,
+        pending: &helix_event::TaskHandle,
+    ) -> Option<&'a Document> {
+        if pending.is_canceled() {
+            return None;
+        }
+        self.focused_document(editor)
+    }
+
+    fn word(&self, doc: &Document) -> String {
+        let text = doc.text().slice(..);
+        let range = if self.selection.len() > 1 {
+            self.selection
+        } else {
+            use helix_core::textobject::{textobject_word, TextObject};
+            textobject_word(text, self.selection, TextObject::Inside, 1, false)
+        };
+        range.fragment(text).into()
+    }
+
+    fn prefill(
+        &self,
+        doc: &Document,
         response: Option<lsp::PrepareRenameResponse>,
     ) -> Result<String, &'static str> {
         match response {
             Some(lsp::PrepareRenameResponse::Range(range)) => {
-                let text = doc!(editor).text();
-
-                Ok(lsp_range_to_range(text, range, offset_encoding)
+                let text = doc.text();
+                Ok(lsp_range_to_range(text, range, self.encoding)
                     .ok_or("lsp sent invalid selection range for rename")?
                     .fragment(text.slice(..))
                     .into())
@@ -1180,74 +1231,73 @@ pub fn rename_symbol(cx: &mut Context) {
             Some(lsp::PrepareRenameResponse::RangeWithPlaceholder { placeholder, .. }) => {
                 Ok(placeholder)
             }
-            Some(lsp::PrepareRenameResponse::DefaultBehavior { .. }) => {
-                Ok(get_prefill_from_word_boundary(editor))
-            }
+            Some(lsp::PrepareRenameResponse::DefaultBehavior { .. }) => Ok(self.word(doc)),
             None => Err("lsp did not respond to prepare rename request"),
         }
     }
 
-    fn create_rename_prompt(
-        editor: &Editor,
-        prefill: String,
-        history_register: Option<char>,
-        language_server_id: Option<LanguageServerId>,
-    ) -> Box<ui::Prompt> {
-        let prompt = ui::Prompt::new(
-            "rename-to:".into(),
-            history_register,
-            ui::completers::none,
-            move |cx: &mut compositor::Context, input: &str, event: PromptEvent| {
-                if event != PromptEvent::Validate {
-                    return;
+    fn submit(&self, cx: &mut compositor::Context, input: &str) {
+        let Some(doc) = self.focused_document(cx.editor) else {
+            cx.editor.set_error("Rename target changed");
+            return;
+        };
+        let request = doc
+            .language_servers_with_feature(LanguageServerFeature::RenameSymbol)
+            .find(|ls| ls.id() == self.server_id)
+            .and_then(|ls| ls.rename_symbol(self.identifier.clone(), self.position, input.into()));
+        let Some(request) = request else {
+            cx.editor
+                .set_error("Rename language server is no longer available");
+            return;
+        };
+        let target = self.clone();
+        cx.jobs.callback(async move {
+            let result = request.await;
+            Ok(Callback::Editor(Box::new(move |editor| match result {
+                Err(error) => editor.set_error(error.to_string()),
+                Ok(Some(_)) if target.document(editor).is_none() => {
+                    editor.set_error("Rename target changed before the server responded")
                 }
-                let (view, doc) = current!(cx.editor);
-
-                let Some(language_server) = doc
-                    .language_servers_with_feature(LanguageServerFeature::RenameSymbol)
-                    .find(|ls| language_server_id.is_none_or(|id| id == ls.id()))
-                else {
-                    cx.editor
-                        .set_error("No configured language server supports symbol renaming");
-                    return;
-                };
-
-                let offset_encoding = language_server.offset_encoding();
-                let pos = doc.position(view.id, offset_encoding);
-                let future = language_server
-                    .rename_symbol(doc.identifier(), pos, input.to_string())
-                    .unwrap();
-
-                match block_on(future) {
-                    Ok(edits) => {
-                        let _ = cx
-                            .editor
-                            .apply_workspace_edit(offset_encoding, &edits.unwrap_or_default());
+                Ok(Some(edit)) => {
+                    if let Err(error) = editor.apply_workspace_edit(target.encoding, &edit) {
+                        editor.set_error(format!(
+                            "Rename failed at change {}: {}",
+                            error.failed_change_idx, error.kind
+                        ));
                     }
-                    Err(err) => cx.editor.set_error(err.to_string()),
                 }
-            },
+                Ok(None) => (),
+            })))
+        });
+    }
+
+    fn prompt(self, editor: &Editor, prefill: String, history: Option<char>) -> Box<ui::Prompt> {
+        Box::new(
+            ui::Prompt::new(
+                "rename-to:".into(),
+                history,
+                ui::completers::none,
+                move |cx, input, event| {
+                    if event != PromptEvent::Validate {
+                        return;
+                    }
+                    self.submit(cx, input);
+                },
+            )
+            .with_line(prefill, editor),
         )
-        .with_line(prefill, editor);
-
-        Box::new(prompt)
     }
+}
 
+pub fn rename_symbol(cx: &mut Context) {
+    // At most one outstanding preparation can open a prompt on the UI thread.
+    thread_local! {
+        static PREPARE: std::cell::RefCell<helix_event::TaskController> = Default::default();
+    }
+    let pending = PREPARE.with_borrow_mut(helix_event::TaskController::restart);
     let (view, doc) = current_ref!(cx.editor);
-    let history_register = cx.register;
-
-    if doc
-        .language_servers_with_feature(LanguageServerFeature::RenameSymbol)
-        .next()
-        .is_none()
-    {
-        cx.editor
-            .set_error("No configured language server supports symbol renaming");
-        return;
-    }
-
-    let language_server_with_prepare_rename_support = doc
-        .language_servers_with_feature(LanguageServerFeature::RenameSymbol)
+    let servers = || doc.language_servers_with_feature(LanguageServerFeature::RenameSymbol);
+    let server = servers()
         .find(|ls| {
             matches!(
                 ls.capabilities().rename_provider,
@@ -1256,36 +1306,41 @@ pub fn rename_symbol(cx: &mut Context) {
                     ..
                 }))
             )
-        });
-
-    if let Some(language_server) = language_server_with_prepare_rename_support {
-        let ls_id = language_server.id();
-        let offset_encoding = language_server.offset_encoding();
-        let pos = doc.position(view.id, offset_encoding);
-        let future = language_server
-            .prepare_rename(doc.identifier(), pos)
-            .unwrap();
-        cx.callback(
-            future,
-            move |editor, compositor, response: Option<lsp::PrepareRenameResponse>| {
-                let prefill = match get_prefill_from_lsp_response(editor, offset_encoding, response)
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        editor.set_error(e);
+        })
+        .or_else(|| servers().next());
+    let Some(server) = server else {
+        cx.editor
+            .set_error("No configured language server supports symbol renaming");
+        return;
+    };
+    let Some(target) = RenameTarget::capture(doc, view, server.id(), server.offset_encoding())
+    else {
+        cx.editor
+            .set_error("Rename requires a document with a file URI");
+        return;
+    };
+    let history = cx.register;
+    if let Some(request) = server.prepare_rename(target.identifier.clone(), target.position) {
+        cx.jobs.callback(async move {
+            let result = request.await;
+            Ok(Callback::EditorCompositor(Box::new(
+                move |editor, compositor| {
+                    let Some(doc) = target.prepared_document(editor, &pending) else {
                         return;
+                    };
+                    match result {
+                        Ok(response) => match target.prefill(doc, response) {
+                            Ok(prefill) => compositor.push(target.prompt(editor, prefill, history)),
+                            Err(error) => editor.set_error(error),
+                        },
+                        Err(error) => editor.set_error(error.to_string()),
                     }
-                };
-
-                let prompt = create_rename_prompt(editor, prefill, history_register, Some(ls_id));
-
-                compositor.push(prompt);
-            },
-        );
+                },
+            )))
+        });
     } else {
-        let prefill = get_prefill_from_word_boundary(cx.editor);
-        let prompt = create_rename_prompt(cx.editor, prefill, history_register, None);
-        cx.push_layer(prompt);
+        let prefill = target.word(doc);
+        cx.push_layer(target.prompt(cx.editor, prefill, history));
     }
 }
 
@@ -1562,4 +1617,70 @@ fn compute_inlay_hints_for_view(
             .await
             .unwrap_or_else(|| Ok(Callback::EditorCompositor(Box::new(|_, _| {}))))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arc_swap::{access::Map, ArcSwap};
+    use helix_core::{syntax, Transaction};
+    use helix_view::{graphics::Rect, theme};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn rename_preparation_is_bound_to_document_view_selection_and_version() {
+        let config = Arc::new(ArcSwap::from_pointee(crate::config::Config::default()));
+        let handlers = crate::handlers::setup_for_test(config.clone());
+        let mut editor = Editor::new(
+            Rect::new(0, 0, 80, 24),
+            Arc::new(theme::Loader::new(&[])),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+            Arc::new(Map::new(config, |config: &crate::config::Config| {
+                &config.editor
+            })),
+            handlers,
+            helix_loader::workspace_trust::WorkspaceTrust::fully_trusted(),
+        );
+        let id = editor.new_file(Action::VerticalSplit);
+        let (view, doc) = current!(editor);
+        let view_id = view.id;
+        doc.set_path(Some(&std::env::temp_dir().join("rename-target.rs")));
+        let edit = Transaction::change(doc.text(), [(0, 0, Some("😀 symbol".into()))].into_iter());
+        doc.apply(&edit, view_id);
+        doc.set_selection(view_id, Selection::point(2));
+        let target = RenameTarget::capture(
+            doc,
+            view,
+            LanguageServerId::default(),
+            OffsetEncoding::Utf16,
+        )
+        .unwrap();
+        let mut controller = helix_event::TaskController::new();
+        let superseded = controller.restart();
+        let pending = controller.restart();
+        assert!(target.prepared_document(&editor, &superseded).is_none());
+        assert!(target.prepared_document(&editor, &pending).is_some());
+        editor.new_file(Action::Replace);
+        assert!(target.focused_document(&editor).is_none());
+        let range = lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 9));
+        assert_eq!(
+            target
+                .prefill(
+                    target.document(&editor).unwrap(),
+                    Some(lsp::PrepareRenameResponse::Range(range))
+                )
+                .unwrap(),
+            "symbol"
+        );
+
+        editor.switch(id, Action::Replace);
+        let doc = editor.document_mut(id).unwrap();
+        doc.set_selection(view_id, Selection::point(0));
+        assert!(target.focused_document(&editor).is_none());
+        let doc = editor.document_mut(id).unwrap();
+        doc.set_selection(view_id, Selection::point(2));
+        let edit = Transaction::change(doc.text(), [(0, 0, Some("x".into()))].into_iter());
+        doc.apply(&edit, view_id);
+        assert!(target.document(&editor).is_none());
+    }
 }
