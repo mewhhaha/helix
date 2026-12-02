@@ -205,8 +205,36 @@ def train_terminal(info, project, config, terminal):
 
     def drain(seconds):
         deadline = time.monotonic() + seconds
+        got_output = False
         while time.monotonic() < deadline:
             ready, _, _ = select.select([master], [], [], min(0.02, max(0, deadline - time.monotonic())))
+            if ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    return got_output
+                if not data:
+                    return got_output
+                captured.extend(data)
+                got_output = True
+        return got_output
+
+    def settle(min_delay=0.15, idle_gap=0.35, max_wait=10.0):
+        # Wait until the instrumented editor finishes draining queued input so
+        # standalone ESC bytes are not coalesced with following characters in
+        # the PTY buffer.
+        start = time.monotonic()
+        last_output = start
+        min_deadline = start + min_delay
+        hard_deadline = start + max(min_delay, max_wait)
+        while True:
+            now = time.monotonic()
+            if now >= hard_deadline:
+                return
+            if now >= min_deadline and (now - last_output) >= idle_gap:
+                return
+            wait = min(0.02, hard_deadline - now)
+            ready, _, _ = select.select([master], [], [], max(0.0, wait))
             if ready:
                 try:
                     data = os.read(master, 65536)
@@ -215,10 +243,14 @@ def train_terminal(info, project, config, terminal):
                 if not data:
                     return
                 captured.extend(data)
+                last_output = time.monotonic()
 
-    def key(keys, delay=0.15):
+    def key(keys, delay=0.15, wait_idle=False, max_wait=10.0):
         os.write(master, keys.encode())
-        drain(delay)
+        if wait_idle:
+            settle(delay, max_wait=max_wait)
+        else:
+            drain(delay)
         if process.poll() is not None:
             raise RuntimeError(f"Training editor exited early ({terminal}, status {process.returncode})")
 
@@ -230,28 +262,28 @@ def train_terminal(info, project, config, terminal):
         )
         os.close(slave)
         slave = None
-        drain(2)
+        settle(2.0, max_wait=6.0)
         for _ in range(3):
             key("gg")
-            key("irequest_handler_", 0.4)  # Score a large word index.
-            key("\x1b")
-            key("\x1b")
-            key("u")
+            key("irequest_handler_", 0.4, wait_idle=True)  # Score a large word index.
+            key("\x1b", 0.2, wait_idle=True, max_wait=2.0)
+            key("\x1b", 0.2, wait_idle=True, max_wait=2.0)
+            key("u", 0.15, wait_idle=True, max_wait=3.0)
             for keys in ("80j", "40l", "gh", "G", "gg", "\x04", "\x15"):
                 key(keys)
-            key("/handler\r")
+            key("/handler\r", 0.15, wait_idle=True, max_wait=3.0)
             key("nnnNNN")
             key(" f", 0.25)
-            key("fixture_1", 0.25)
-            key("\x1b")
+            key("fixture_1", 0.25, wait_idle=True, max_wait=3.0)
+            key("\x1b", 0.2, wait_idle=True, max_wait=2.0)
             key(" b", 0.25)
-            key("fixture", 0.25)
-            key("\x1b")
-            key(":buffer-next\r", 0.25)
+            key("fixture", 0.25, wait_idle=True, max_wait=2.0)
+            key("\x1b", 0.2, wait_idle=True, max_wait=2.0)
+            key(":buffer-next\r", 0.25, wait_idle=True, max_wait=3.0)
             key("\x17v")
-            key("\x17q")
+            key("\x17q", 0.15, wait_idle=True, max_wait=3.0)
         os.write(master, b"\x1b")
-        drain(0.15)
+        settle(0.2, max_wait=2.0)
         os.write(master, b":qa!\r")
         deadline = time.monotonic() + 10
         while process.poll() is None and time.monotonic() < deadline:
