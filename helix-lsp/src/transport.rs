@@ -367,7 +367,7 @@ impl Transport {
     ) -> (
         UnboundedReceiver<(LanguageServerId, jsonrpc::Call)>,
         OutboundSender,
-        watch::Sender<bool>,
+        watch::Receiver<bool>,
         watch::Receiver<bool>,
     ) {
         let (client_tx, rx) = unbounded_channel();
@@ -407,10 +407,10 @@ impl Transport {
             client_tx,
             client_rx,
             inject_rx,
-            initialized,
+            initialize,
         ));
 
-        (rx, tx, initialize, shutdown)
+        (rx, tx, initialized, shutdown)
     }
 
     async fn recv_server_message(
@@ -713,10 +713,10 @@ impl Transport {
         client_tx: UnboundedSender<(LanguageServerId, jsonrpc::Call)>,
         mut client_rx: UnboundedReceiver<Payload>,
         mut inject_rx: UnboundedReceiver<Payload>,
-        mut initialized: watch::Receiver<bool>,
+        initialized: watch::Sender<bool>,
     ) {
         let mut pending_messages: Vec<Payload> = Vec::new();
-        let mut is_pending = true;
+        let mut is_pending = !*initialized.borrow();
 
         // Servers may ask the client questions during initialization. Their
         // responses must be sent immediately so initialization can complete.
@@ -772,39 +772,6 @@ impl Transport {
                         }
                     }
                 }
-                ready = async { initialized.wait_for(|ready| *ready).await.is_ok() }, if is_pending => {
-                    if !ready { break; }
-                    // server successfully initialized
-                    is_pending = false;
-
-                    // Hack: inject an initialized notification so we trigger code that needs to happen after init
-                    let notification = ServerMessage::Call(jsonrpc::Call::Notification(jsonrpc::Notification {
-                        jsonrpc: None,
-
-                        method: lsp::notification::Initialized::METHOD.to_string(),
-                        params: jsonrpc::Params::None,
-                    }));
-                    let language_server_name = &transport.name;
-                    match transport.process_server_message(&client_tx, notification, language_server_name).await {
-                        Ok(_) => {}
-                        Err(err) => {
-                            error!("{language_server_name} err: <- {err:?}");
-                        }
-                    }
-
-                    // drain the pending queue and send payloads to server
-                    for msg in pending_messages.drain(..) {
-                        log::info!("Draining pending message {:?}", msg);
-                        match transport.send_payload_to_server(&mut server_stdin, msg).await {
-                            Ok(_) => {}
-                            Err(err) => {
-                                error!("{language_server_name} err: <- {err:?}");
-                                transport.disconnect();
-                                return;
-                            }
-                        }
-                    }
-                }
                 msg = client_rx.recv() => {
                     if let Some(msg) = msg {
                         if msg.is_canceled() {
@@ -821,6 +788,7 @@ impl Transport {
                             log::info!("Language server not initialized, delaying request");
                             pending_messages.push(msg);
                         } else {
+                            let completes_initialization = is_pending && matches!(&msg, Payload::Notification(notification) if notification.method == lsp::notification::Initialized::METHOD);
                             let is_shutdown_msg = is_shutdown(&msg);
                             let is_exit_msg = is_exit(&msg);
                             // Set the flag *before* flushing to stdin so that the recv task
@@ -833,6 +801,25 @@ impl Transport {
                             }
                             match transport.send_payload_to_server(&mut server_stdin, msg).await {
                                 Ok(_) => {
+                                    if completes_initialization {
+                                        is_pending = false;
+                                        initialized.send_replace(true);
+                                        let event = jsonrpc::Call::Notification(jsonrpc::Notification {
+                                            jsonrpc: None,
+                                            method: lsp::notification::Initialized::METHOD.into(),
+                                            params: jsonrpc::Params::None,
+                                        });
+                                        if client_tx.send((transport.id, event)).is_err() {
+                                            break;
+                                        }
+                                        for message in pending_messages.drain(..) {
+                                            if let Err(err) = transport.send_payload_to_server(&mut server_stdin, message).await {
+                                                error!("{} draining pending requests: {err:?}", transport.name);
+                                                transport.disconnect();
+                                                return;
+                                            }
+                                        }
+                                    }
                                     // `exit` is the last thing a shutting-down client sends;
                                     // signal that it has reached the server's stdin.
                                     if is_exit_msg {

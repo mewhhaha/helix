@@ -400,12 +400,10 @@ impl Buffer {
     /// and that the whole run fits inside the buffer area.
     #[inline]
     pub fn set_tab(&mut self, x: u16, y: u16, tab: &str, style: Style) {
-        let mut index = self.index_of(x, y);
-        for (i, ch) in tab.char_indices() {
+        for (index, (i, ch)) in (self.index_of(x, y)..).zip(tab.char_indices()) {
             let cell = &mut self.content[index];
             cell.set_symbol_with_width(&tab[i..i + ch.len_utf8()], 1);
             cell.set_style(style);
-            index += 1;
         }
     }
 
@@ -492,65 +490,39 @@ impl Buffer {
             return (x, y);
         }
 
+        let available = width.min(usize::from(self.area.right() - x));
+        if truncate_start {
+            let graphemes = string
+                .grapheme_indices(true)
+                .map(|(byte, grapheme)| (grapheme, style(byte)));
+            return self.set_suffix(x, y, available, string.width(), ellipsis, graphemes);
+        }
+
         let mut index = self.index_of(x, y);
         let mut x_offset = x as usize;
-        let width = if ellipsis { width - 1 } else { width };
+        let width = available - usize::from(ellipsis);
         let graphemes = string.grapheme_indices(true);
-        let max_offset = min(self.area.right() as usize, width.saturating_add(x as usize));
-        if !truncate_start {
-            for (byte_offset, s) in graphemes {
-                let width = s.width();
-                if width == 0 {
-                    continue;
-                }
-                // `x_offset + width > max_offset` could be integer overflow on 32-bit machines if we
-                // change dimensions to usize or u32 and someone resizes the terminal to 1x2^32.
-                if width > max_offset.saturating_sub(x_offset) {
-                    break;
-                }
+        let max_offset = x as usize + width;
+        for (byte_offset, s) in graphemes {
+            let width = s.width();
+            if width == 0 {
+                continue;
+            }
+            if width > max_offset - x_offset {
+                break;
+            }
 
-                self.content[index].set_symbol(s);
-                self.content[index].set_style(style(byte_offset));
-                // Reset following cells if multi-width (they would be hidden by the grapheme),
-                for i in index + 1..index + width {
-                    self.content[i].reset();
-                }
-                index += width;
-                x_offset += width;
+            self.content[index].set_symbol(s);
+            self.content[index].set_style(style(byte_offset));
+            // Reset following cells if multi-width (they would be hidden by the grapheme).
+            for cell in &mut self.content[index + 1..index + width] {
+                cell.reset();
             }
-            if ellipsis && x_offset - (x as usize) < string.width() {
-                self.content[index].set_symbol("…");
-            }
-        } else {
-            let mut start_index = self.index_of(x, y);
-            let mut index = self.index_of(max_offset as u16, y);
-
-            let content_width = string.width();
-            let truncated = content_width > width;
-            if ellipsis && truncated {
-                self.content[start_index].set_symbol("…");
-                start_index += 1;
-            }
-            if !truncated {
-                index -= width - content_width;
-            }
-            for (byte_offset, s) in graphemes.rev() {
-                let width = s.width();
-                if width == 0 {
-                    continue;
-                }
-                let start = index - width;
-                if start < start_index {
-                    break;
-                }
-                self.content[start].set_symbol(s);
-                self.content[start].set_style(style(byte_offset));
-                for i in start + 1..index {
-                    self.content[i].reset();
-                }
-                index -= width;
-                x_offset += width;
-            }
+            index += width;
+            x_offset += width;
+        }
+        if ellipsis && x_offset - (x as usize) < string.width() {
+            self.content[index].set_symbol("…");
         }
         (x_offset as u16, y)
     }
@@ -563,39 +535,51 @@ impl Buffer {
             return (x, y);
         }
 
-        let mut x_offset = x as usize;
-        let max_offset = min(self.area.right(), width.saturating_add(x));
-        let mut start_index = self.index_of(x, y);
-        let mut index = self.index_of(max_offset, y);
+        let available = usize::from(width.min(self.area.right() - x));
+        let graphemes = spans.0.iter().flat_map(|span| {
+            span.content
+                .graphemes(true)
+                .map(move |grapheme| (grapheme, span.style))
+        });
+        self.set_suffix(x, y, available, spans.width(), true, graphemes)
+    }
 
-        let content_width = spans.width();
-        let truncated = content_width > width as usize;
-        if truncated {
-            self.content[start_index].set_symbol("…");
-            start_index += 1;
-        } else {
-            index -= width as usize - content_width;
+    fn set_suffix<'a>(
+        &mut self,
+        x: u16,
+        y: u16,
+        available: usize,
+        content_width: usize,
+        ellipsis: bool,
+        graphemes: impl DoubleEndedIterator<Item = (&'a str, Style)>,
+    ) -> (u16, u16) {
+        let first = self.index_of(x, y);
+        let end = first + available.min(content_width);
+        let mut start = first;
+        if ellipsis && content_width > available {
+            self.content[first].set_symbol("…");
+            start += 1;
         }
-        for span in spans.0.iter().rev() {
-            for s in span.content.graphemes(true).rev() {
-                let width = s.width();
-                if width == 0 {
-                    continue;
-                }
-                let start = index - width;
-                if start < start_index {
-                    break;
-                }
-                self.content[start].set_symbol(s);
-                self.content[start].set_style(span.style);
-                for i in start + 1..index {
-                    self.content[i].reset();
-                }
-                index -= width;
-                x_offset += width;
+
+        let mut index = end;
+        for (symbol, style) in graphemes.rev() {
+            let width = symbol.width();
+            if width == 0 {
+                continue;
             }
+            if width > index - start {
+                break;
+            }
+            self.content[index - width]
+                .set_symbol(symbol)
+                .set_style(style);
+            for cell in &mut self.content[index - width + 1..index] {
+                cell.reset();
+            }
+            index -= width;
         }
-        (x_offset as u16, y)
+        let written_end = if index < end { end } else { start };
+        (x + (written_end - first) as u16, y)
     }
 
     /// Print at most the first `width` characters of a [Spans] if enough space is available
@@ -681,6 +665,42 @@ impl Buffer {
         for x in area.left()..area.right() {
             for y in area.top()..area.bottom() {
                 let cell = &mut self[(x, y)];
+                cell.reset();
+                cell.set_style(style);
+            }
+        }
+    }
+
+    /// Clear a foreground layer, blanking glyphs that straddle its edges.
+    /// Cells outside the layer keep their existing styles.
+    pub fn clear_with_wide_edges(&mut self, area: Rect, style: Style) {
+        let area = self.area.intersection(area);
+        if area.width == 0 {
+            return;
+        }
+        for y in area.top()..area.bottom() {
+            let row = self.index_of(self.area.left(), y);
+            let left = self.index_of(area.left(), y);
+            let right = left + usize::from(area.width);
+            let row_end = row + usize::from(self.area.width);
+            for edge in [left, right] {
+                if edge == row || edge == row_end {
+                    continue;
+                }
+                // Continuation cells use ordinary blank symbols. Search back
+                // far enough to find a leading cell of any representable width.
+                let start = row.max(edge.saturating_sub(usize::from(u8::MAX) - 1));
+                if let Some(leader) = (start..edge)
+                    .rev()
+                    .find(|&i| self.content[i].width() > edge - i)
+                {
+                    let end = (leader + self.content[leader].width()).min(row_end);
+                    for cell in &mut self.content[leader..end] {
+                        cell.set_symbol(" ");
+                    }
+                }
+            }
+            for cell in &mut self.content[left..right] {
                 cell.reset();
                 cell.set_style(style);
             }
@@ -818,6 +838,61 @@ impl std::ops::IndexMut<(u16, u16)> for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffix_truncation_respects_narrow_fields_and_row_edges() {
+        for styled in [false, true] {
+            for (x, text, width, end, expected) in [
+                (0, "界", 1, 1, "…"),
+                (1, "界", 2, 3, "界"),
+                (2, "ab", u16::MAX, 3, "…"),
+                (2, "a", u16::MAX, 3, "a"),
+            ] {
+                let mut buffer = Buffer::empty(Rect::new(0, 0, 3, 2));
+                let position = if styled {
+                    buffer.set_spans_truncated(x, 0, &Spans::from(text), width)
+                } else {
+                    buffer.set_string_truncated(
+                        x,
+                        0,
+                        text,
+                        usize::from(width),
+                        |_| Style::default(),
+                        true,
+                        true,
+                    )
+                };
+                assert_eq!(position, (end, 0));
+                assert_eq!(buffer[(x, 0)].symbol.as_str(), expected);
+                assert_eq!(buffer[(0, 1)].symbol.as_str(), " ");
+            }
+        }
+    }
+
+    #[test]
+    fn popup_clear_preserves_outside_styles_and_repaints_a_cut_wide_glyph() {
+        let area = Rect::new(0, 0, 5, 1);
+        let mut document = Buffer::empty(area);
+        let outside = Style::default().bg(Color::Blue);
+        document.set_grapheme(0, 0, "界", 2, outside);
+        document.set_grapheme(2, 0, "界", 2, outside);
+        document[(3, 0)].set_style(outside);
+        let mut popup = document.clone();
+        popup.clear_with_wide_edges(Rect::new(1, 0, 2, 1), Style::default().bg(Color::Green));
+        popup[(1, 0)].set_symbol("P");
+        assert_eq!(popup[(0, 0)].symbol.as_str(), " ");
+        assert_eq!(popup[(0, 0)].bg, Color::Blue);
+        assert_eq!(popup[(3, 0)].bg, Color::Blue);
+        assert!(document
+            .diff_iter(&popup)
+            .any(|(x, _, cell)| x == 1 && cell.symbol.as_str() == "P"));
+        let restored: Vec<_> = popup
+            .diff_iter(&document)
+            .filter(|(_, _, cell)| cell.symbol.as_str() == "界")
+            .map(|(x, _, _)| x)
+            .collect();
+        assert_eq!(restored, [0, 2]);
+    }
 
     fn cell(s: &str) -> Cell {
         let mut cell = Cell::default();

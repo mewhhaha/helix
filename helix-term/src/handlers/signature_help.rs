@@ -152,12 +152,25 @@ fn active_param_range(
             Some((start, start + string.len()))
         }
         lsp::ParameterLabel::LabelOffsets([start, end]) => {
-            // LS sends offsets based on utf-16 based string representation
-            // but highlighting in helix is done using byte offset.
-            use helix_core::str_utils::char_to_byte_idx;
-            let from = char_to_byte_idx(&signature.label, *start as usize);
-            let to = char_to_byte_idx(&signature.label, *end as usize);
-            Some((from, to))
+            let (start, end) = (*start as usize, *end as usize);
+            if start >= end {
+                return None;
+            }
+            let mut utf16 = 0;
+            let mut from = None;
+            for (byte, ch) in signature.label.char_indices() {
+                if utf16 == end {
+                    return Some((from?, byte));
+                }
+                if utf16 > end {
+                    return None;
+                }
+                if utf16 == start {
+                    from = Some(byte);
+                }
+                utf16 += ch.len_utf16();
+            }
+            (utf16 == end).then_some((from?, signature.label.len()))
         }
     }
 }
@@ -364,4 +377,39 @@ pub(super) fn register_hooks(handlers: &Handlers) {
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_parameter_offsets_require_complete_utf16_scalars() {
+        let label = "f(😀, x)";
+        for (offsets, expected) in [
+            ([6, 7], Some("x")),
+            ([2, 4], Some("😀")),
+            ([7, 8], Some(")")),
+            ([3, 4], None),
+            ([2, 3], None),
+            ([7, 6], None),
+            ([6, 9], None),
+            ([8, 8], None),
+        ] {
+            let signature = SignatureInformation {
+                label: label.into(),
+                documentation: None,
+                parameters: Some(vec![lsp::ParameterInformation {
+                    label: lsp::ParameterLabel::LabelOffsets(offsets),
+                    documentation: None,
+                }]),
+                active_parameter: None,
+            };
+            assert_eq!(
+                active_param_range(&signature, None).map(|(start, end)| &label[start..end]),
+                expected,
+                "{offsets:?}"
+            );
+        }
+    }
 }

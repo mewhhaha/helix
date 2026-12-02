@@ -100,7 +100,18 @@ Use `--side base` for a range starting on a removed or replaced line. If a
 later edit restores that line, `list` reports the base-side thread as
 `outside_diff`. For files too large to diff, it reports `diff_unavailable`.
 Repeat `start` after code changes to refresh the snapshot. Existing threads
-keep their originals. Missing or ambiguous anchors are reported as outdated.
+keep their originals. Missing or ambiguous anchors are reported as `outdated`.
+An open base-side thread reports `base_unavailable` when its base cannot be
+read. The `base_errors` object gives the error by review ID. A thread reports
+`search_exhausted` when relocation reaches its work limit before it can
+establish a unique match.
+
+`hx review status [DIR] [--all]` summarizes files, reviews, and thread counts.
+Add `--all` for session details. `hx review clean [DIR] [--resolved] [--dry-run]`
+removes empty sidecars and orphan locks. Add `--resolved` to include files
+whose threads are all resolved, or `--dry-run` to preview removals. Both
+commands default to the current directory and skip `.git` and `target`.
+
 `hx review --help` documents all options, including
 message editing, reopening, and removal. A fully deleted file can still receive
 base-side comments through its original path.

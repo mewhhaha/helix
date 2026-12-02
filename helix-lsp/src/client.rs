@@ -323,11 +323,7 @@ impl Client {
         id: LanguageServerId,
         name: String,
         req_timeout: u64,
-    ) -> Result<(
-        Self,
-        UnboundedReceiver<(LanguageServerId, Call)>,
-        watch::Sender<bool>,
-    )> {
+    ) -> Result<(Self, UnboundedReceiver<(LanguageServerId, Call)>)> {
         info!("Starting lsp {name:?} in root {root_path:?}");
         // Resolve path to the binary
         let cmd = helix_stdx::env::which(cmd)?;
@@ -350,7 +346,7 @@ impl Client {
         let reader = BufReader::new(process.stdout.take().expect("Failed to open stdout"));
         let stderr = BufReader::new(process.stderr.take().expect("Failed to open stderr"));
 
-        let (server_rx, server_tx, initialize_notify, shutdown_flushed) =
+        let (server_rx, server_tx, initialized, shutdown_flushed) =
             Transport::start(reader, writer, stderr, id, name.clone());
 
         let workspace_folders = root_uri
@@ -371,11 +367,11 @@ impl Client {
             root_path,
             root_uri,
             workspace_folders: Mutex::new(workspace_folders),
-            initialized: initialize_notify.subscribe(),
+            initialized,
             shutdown_flushed,
         };
 
-        Ok((client, server_rx, initialize_notify))
+        Ok((client, server_rx))
     }
 
     pub fn name(&self) -> &str {
@@ -403,7 +399,7 @@ impl Client {
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.capabilities.get().is_some()
+        *self.initialized.borrow()
     }
 
     pub fn capabilities(&self) -> &lsp::ServerCapabilities {

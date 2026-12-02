@@ -270,3 +270,76 @@ fn canceled_status_stops_before_repository_discovery_or_callbacks() {
     )
     .unwrap();
 }
+
+#[test]
+fn status_combines_index_and_worktree_changes() {
+    use std::{cell::RefCell, collections::BTreeMap};
+    let repo = empty_git_repo();
+    let dir = repo.path();
+    for file in [
+        "staged",
+        "unstaged",
+        "partial",
+        "deleted",
+        "original",
+        "before-edit",
+    ] {
+        std::fs::write(dir.join(file), file).unwrap();
+    }
+    create_commit(dir, true);
+    for file in ["staged", "partial", "added"] {
+        std::fs::write(dir.join(file), "index version").unwrap();
+    }
+    exec_git_cmd("add staged partial added", dir);
+    exec_git_cmd("rm deleted", dir);
+    exec_git_cmd("mv original renamed", dir);
+    exec_git_cmd("mv before-edit renamed-and-edited", dir);
+    for file in ["unstaged", "partial", "untracked", "renamed-and-edited"] {
+        std::fs::write(dir.join(file), "worktree version").unwrap();
+    }
+
+    let changes = RefCell::new(BTreeMap::new());
+    git::for_each_changed_file(dir, true, Default::default(), |item| {
+        let item = item.unwrap();
+        let name = item
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        if name == "renamed" {
+            assert_eq!(
+                item.staged
+                    .as_ref()
+                    .unwrap()
+                    .renamed_from()
+                    .unwrap()
+                    .file_name()
+                    .unwrap(),
+                "original"
+            );
+        }
+        let statuses = (
+            item.staged.map(|s| s.label()),
+            item.unstaged.map(|s| s.label()),
+        );
+        assert!(changes.borrow_mut().insert(name, statuses).is_none());
+        true
+    })
+    .unwrap();
+    let changes = changes.into_inner();
+    assert_eq!(changes.len(), 8);
+    for (name, staged, unstaged) in [
+        ("added", Some("added"), None),
+        ("staged", Some("modified"), None),
+        ("unstaged", None, Some("modified")),
+        ("partial", Some("modified"), Some("modified")),
+        ("deleted", Some("deleted"), None),
+        ("renamed", Some("renamed"), None),
+        ("renamed-and-edited", Some("renamed"), Some("modified")),
+        ("untracked", None, Some("untracked")),
+    ] {
+        assert_eq!(changes[name], (staged, unstaged), "{name}");
+    }
+}

@@ -48,6 +48,8 @@ use crate::{
     editor::Config,
     events::{DocumentDidChange, SelectionDidChange},
     expansion,
+    graphics::Color,
+    handlers::word_index::Coordinator as WordIndexCoordinator,
     view::ViewPosition,
     DocumentId, Editor, Theme, View, ViewId,
 };
@@ -591,6 +593,8 @@ pub struct LoadedDocument {
 
 pub struct Document {
     pub(crate) id: DocumentId,
+    /// Assigned alongside the editor's document ID.
+    pub(crate) word_index: Option<WordIndexCoordinator>,
     text: Rope,
     formatter_cache: Arc<FormatterCache>,
     grapheme_position_cache: helix_core::GraphemePositionCache,
@@ -711,11 +715,56 @@ pub struct DocumentColorSwatches {
     /// Sorted, non-overlapping character ranges with LSP color backgrounds
     /// and contrasting foregrounds.
     pub color_ranges: Arc<Vec<(syntax::Highlight, std::ops::Range<usize>)>>,
+    /// Raw channels in the same order as the corresponding swatch and value highlights.
+    pub swatch_rgba: Vec<[f32; 4]>,
+    pub range_rgba: Vec<[f32; 4]>,
+    pub composited_background: Option<Color>,
     /// Immutable content/color fingerprints, refreshed when positions change.
     pub layout_keys: Option<[u64; 3]>,
 }
 
 impl DocumentColorSwatches {
+    pub fn theme_background(theme: &Theme) -> Option<Color> {
+        theme
+            .get("ui.background")
+            .bg
+            .or_else(|| theme.get("ui.text").bg)
+    }
+
+    pub fn recomposite(&mut self, background: Option<Color>) {
+        if self.composited_background == background {
+            return;
+        }
+
+        let translucent = |rgba: &[f32; 4]| rgba[3] < 1.0;
+        let swatches_changed = self.swatch_rgba.iter().any(translucent);
+        let ranges_changed = self.range_rgba.iter().any(translucent);
+        if !swatches_changed && !ranges_changed {
+            return;
+        }
+        if swatches_changed {
+            for (highlight, &rgba) in self.colors.iter_mut().zip(&self.swatch_rgba) {
+                if translucent(&rgba) {
+                    let (r, g, b) = composite_rgba(rgba, background);
+                    *highlight = Theme::rgb_highlight(r, g, b);
+                }
+            }
+        }
+        if ranges_changed {
+            for ((highlight, _), &rgba) in Arc::make_mut(&mut self.color_ranges)
+                .iter_mut()
+                .zip(&self.range_rgba)
+            {
+                if translucent(&rgba) {
+                    let (r, g, b) = composite_rgba(rgba, background);
+                    *highlight = Theme::rgb_background_highlight(r, g, b);
+                }
+            }
+        }
+        self.composited_background = background;
+        self.refresh_layout_keys();
+    }
+
     pub fn refresh_layout_keys(&mut self) {
         self.layout_keys = Some([
             InlineAnnotation::layout_key(&self.color_swatches),
@@ -723,6 +772,23 @@ impl DocumentColorSwatches {
             TextAnnotations::highlights_key(&self.colors),
         ]);
     }
+}
+
+/// Convert normalized RGBA to terminal RGB, blending over a known RGB background.
+pub fn composite_rgba([r, g, b, alpha]: [f32; 4], background: Option<Color>) -> (u8, u8, u8) {
+    let rgb = match background {
+        Some(Color::Rgb(br, bg, bb)) => [
+            r * alpha + br as f32 / 255.0 * (1.0 - alpha),
+            g * alpha + bg as f32 / 255.0 * (1.0 - alpha),
+            b * alpha + bb as f32 / 255.0 * (1.0 - alpha),
+        ],
+        _ => [r, g, b],
+    };
+    (
+        (rgb[0] * 255.0).round() as u8,
+        (rgb[1] * 255.0).round() as u8,
+        (rgb[2] * 255.0).round() as u8,
+    )
 }
 
 /// Highlight ranges returned by LSP `textDocument/documentHighlight` for a view.
@@ -1287,6 +1353,7 @@ impl Document {
 
         Self {
             id: DocumentId::default(),
+            word_index: None,
             active_snippet: None,
             path: None,
             relative_path: OnceCell::new(),
@@ -1970,6 +2037,9 @@ impl Document {
         self.color_swatch_controller.cancel();
         self.color_swatches = None;
         self.language = language_config;
+        if let Some(word_index) = &self.word_index {
+            word_index.reconcile(self);
+        }
         self.syntax = self.language.as_ref().and_then(|config| {
             Syntax::new(self.text.slice(..), config.language(), loader)
                 .map_err(|err| {

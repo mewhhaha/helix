@@ -258,6 +258,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skipped_combining_anchor_keeps_following_annotation_and_its_highlight() {
+        use crate::doc_formatter::{DocumentFormatter, FormatterCache, GraphemeSource, TextFormat};
+        use crate::Rope;
+
+        let prefix = "x".repeat(2400);
+        let text = Rope::from_str(&format!("{prefix}e\u{301}z"));
+        let valid = prefix.len() + 2;
+        let inline = [
+            InlineAnnotation::new(valid - 1, "discarded"),
+            InlineAnnotation::new(valid, "■"),
+        ];
+        let highlights = [Highlight::new(2), Highlight::new(7)];
+        let mut annotations = TextAnnotations::default();
+        annotations.add_inline_annotations_with_highlights(&inline, &highlights);
+        let check = |formatter: DocumentFormatter<'_>| {
+            let actual: Vec<_> = formatter
+                .filter_map(|grapheme| match grapheme.source {
+                    GraphemeSource::VirtualText { highlight, .. } => {
+                        Some((grapheme.char_idx, highlight))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, [(valid, Some(highlights[1]))]);
+        };
+        let format = TextFormat::default();
+        check(DocumentFormatter::new_at_prev_checkpoint(
+            text.slice(..),
+            &format,
+            &annotations,
+            0,
+        ));
+
+        let cached = TextFormat {
+            checkpoint_cache: Some(Arc::new(FormatterCache::default())),
+            ..format
+        };
+        check(DocumentFormatter::new_at_prev_checkpoint(
+            text.slice(..),
+            &cached,
+            &annotations,
+            0,
+        ));
+        let resumed =
+            DocumentFormatter::new_at_prev_checkpoint(text.slice(..), &cached, &annotations, valid);
+        assert!(resumed.next_char_pos() > 0 && resumed.next_char_pos() < valid);
+        check(resumed);
+    }
+
+    #[test]
     fn prepared_fingerprints_match_content_and_track_replacements() {
         let inline = [InlineAnnotation::new(10_000, "■")];
         let colors = [Highlight::new(2)];
@@ -429,14 +479,21 @@ impl<A, M> Layer<'_, A, M> {
     }
 
     pub fn consume(&self, char_idx: usize, get_char_idx: impl Fn(&A) -> usize) -> Option<&A> {
-        let annot = self.annotations.get(self.current_index.get())?;
-        debug_assert!(get_char_idx(annot) >= char_idx);
-        if get_char_idx(annot) == char_idx {
-            self.current_index.set(self.current_index.get() + 1);
-            Some(annot)
-        } else {
-            None
+        let mut index = self.current_index.get();
+        while let Some(annot) = self.annotations.get(index) {
+            match get_char_idx(annot).cmp(&char_idx) {
+                Ordering::Less => index += 1,
+                Ordering::Equal => {
+                    self.current_index.set(index + 1);
+                    return Some(annot);
+                }
+                Ordering::Greater => break,
+            }
         }
+        if index != self.current_index.get() {
+            self.current_index.set(index);
+        }
+        None
     }
 }
 
@@ -801,11 +858,12 @@ impl<'a> TextAnnotations<'a> {
         char_idx: usize,
     ) -> Option<(&InlineAnnotation, Option<Highlight>)> {
         self.inline_annotations.iter().find_map(|layer| {
-            let index = layer.current_index.get();
             let annotation = layer.consume(char_idx, |annot| annot.char_idx)?;
             let highlight = match layer.metadata {
                 InlineHighlights::Homogeneous(highlight) => highlight,
-                InlineHighlights::Heterogeneous(highlights) => Some(highlights[index]),
+                InlineHighlights::Heterogeneous(highlights) => {
+                    Some(highlights[layer.current_index.get() - 1])
+                }
             };
             Some((annotation, highlight))
         })

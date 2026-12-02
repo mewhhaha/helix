@@ -3,13 +3,19 @@
 //! This provides an eventually consistent set of words used in any open buffers. This set is
 //! later used for lexical completion.
 
-use std::{borrow::Cow, collections::VecDeque, iter, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::VecDeque, iter, ops::Range, sync::Arc, time::Duration};
 
 use foldhash::HashMap;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use helix_core::{
-    chars::char_is_word, diff::compare_ropes, fuzzy::fuzzy_match_parallel, ChangeSet, Rope,
-    RopeSlice,
+    chars::char_is_word,
+    diff::compare_ropes,
+    fuzzy::fuzzy_match_parallel,
+    graphemes::{
+        ensure_grapheme_boundary_next, ensure_grapheme_boundary_prev, next_grapheme_boundary,
+        prev_grapheme_boundary,
+    },
+    ChangeSet, Rope, RopeSlice,
 };
 use helix_event::{register_hook, AsyncHook, TaskController, TaskHandle};
 use helix_stdx::rope::RopeSliceExt as _;
@@ -20,8 +26,8 @@ use tokio::{
 };
 
 use crate::{
-    events::{ConfigDidChange, DocumentDidChange, DocumentDidClose, DocumentDidOpen},
-    DocumentId,
+    events::{ConfigDidChange, DocumentDidChange, DocumentDidClose},
+    Document, DocumentId,
 };
 
 use super::Handlers;
@@ -42,18 +48,15 @@ struct Change {
 
 #[derive(Debug)]
 enum Event {
-    Insert(DocumentId, Rope),
-    Update(DocumentId, Change),
-    Delete(DocumentId, Rope),
-    /// Clear the entire word index.
-    /// This is used to clear memory when the feature is turned off.
-    Clear,
+    Insert(Rope),
+    Update(Change),
+    Delete,
 }
 
 /// At most one pending revision per open document. Sending a newer revision
 /// cancels its active preparation before replacing the pending work.
 #[derive(Debug, Default, Clone)]
-struct Coordinator {
+pub(crate) struct Coordinator {
     pending: Arc<Mutex<Pending>>,
     notify: Arc<Notify>,
 }
@@ -62,45 +65,72 @@ struct Coordinator {
 struct Pending {
     events: HashMap<DocumentId, Event>,
     order: VecDeque<DocumentId>,
-    clear: bool,
     active: HashMap<DocumentId, TaskController>,
-    generation: u64,
+    members: HashMap<DocumentId, u64>,
+    next_generation: u64,
 }
 
-fn send(coordinator: &Coordinator, event: Event) {
-    let mut pending = coordinator.pending.lock();
-    if matches!(&event, Event::Update(_, change) if change.generation != pending.generation) {
-        return;
+impl Pending {
+    fn enqueue(&mut self, doc: DocumentId, event: Event) {
+        if let Some(controller) = self.active.get_mut(&doc) {
+            controller.cancel();
+        }
+        if !self.events.contains_key(&doc) {
+            self.order.push_back(doc);
+        }
+        self.events.insert(doc, event);
     }
-    let doc = match &event {
-        Event::Insert(doc, _) | Event::Update(doc, _) | Event::Delete(doc, _) => *doc,
-        Event::Clear => {
-            pending.generation = pending.generation.wrapping_add(1);
-            pending.clear = true;
-            pending.events.clear();
-            pending.order.clear();
-            for controller in pending.active.values_mut() {
-                controller.cancel();
+}
+
+impl Coordinator {
+    pub(crate) fn reconcile(&self, doc: &Document) {
+        let text = doc.word_completion_enabled().then(|| doc.text());
+        self.set_membership(doc.id(), text);
+    }
+
+    fn set_membership(&self, doc: DocumentId, text: Option<&Rope>) {
+        let mut pending = self.pending.lock();
+        if let Some(text) = text {
+            if pending.members.contains_key(&doc) {
+                return;
             }
-            coordinator.notify.notify_one();
+            let generation = pending.next_generation;
+            pending.next_generation = generation.wrapping_add(1);
+            pending.members.insert(doc, generation);
+            pending.enqueue(doc, Event::Insert(text.clone()));
+        } else if pending.members.remove(&doc).is_some() {
+            pending.enqueue(doc, Event::Delete);
+        } else {
             return;
         }
-    };
-    if let Some(controller) = pending.active.get_mut(&doc) {
-        controller.cancel();
+        self.notify.notify_one();
     }
-    if !pending.events.contains_key(&doc) {
-        pending.order.push_back(doc);
+
+    fn remove(&self, doc: DocumentId) {
+        let mut pending = self.pending.lock();
+        pending.members.remove(&doc);
+        pending.enqueue(doc, Event::Delete);
+        self.notify.notify_one();
     }
-    pending.events.insert(doc, event);
-    coordinator.notify.notify_one();
+
+    fn generation(&self, doc: DocumentId) -> Option<u64> {
+        self.pending.lock().members.get(&doc).copied()
+    }
+
+    fn update(&self, doc: DocumentId, change: Change) {
+        let mut pending = self.pending.lock();
+        if pending.members.get(&doc) == Some(&change.generation) {
+            pending.enqueue(doc, Event::Update(change));
+            self.notify.notify_one();
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Handler {
     pub(super) index: WordIndex,
     /// A sender into an async hook which debounces updates to the index.
-    hook: mpsc::Sender<Event>,
+    hook: mpsc::Sender<(DocumentId, Change)>,
     /// A sender to a tokio task which coordinates the indexing of documents.
     ///
     /// See [WordIndex::run]. A supervisor-like task is in charge of spawning tasks to update the
@@ -126,12 +156,26 @@ impl Handler {
             hook: Hook {
                 changes: HashMap::default(),
                 coordinator: coordinator.clone(),
-                generation: 0,
             }
             .spawn(),
             index,
             coordinator,
             _cancel: cancel,
+        }
+    }
+
+    pub(crate) fn track(&self, doc: &mut Document) {
+        doc.word_index = Some(self.coordinator.clone());
+        self.coordinator.reconcile(doc);
+    }
+
+    pub(crate) fn remove(&self, doc: DocumentId) {
+        self.coordinator.remove(doc);
+    }
+
+    fn reconcile_documents<'a>(&self, docs: impl IntoIterator<Item = &'a Document>) {
+        for doc in docs {
+            self.coordinator.reconcile(doc);
         }
     }
 }
@@ -140,77 +184,47 @@ impl Handler {
 struct Hook {
     changes: HashMap<DocumentId, Change>,
     coordinator: Coordinator,
-    generation: u64,
-}
-
-impl Hook {
-    fn sync_generation(&mut self) {
-        let generation = self.coordinator.pending.lock().generation;
-        if self.generation != generation {
-            self.changes.clear();
-            self.generation = generation;
-        }
-    }
 }
 
 const DEBOUNCE: Duration = Duration::from_secs(1);
 
 impl AsyncHook for Hook {
-    type Event = Event;
+    type Event = (DocumentId, Change);
 
-    fn handle_event(&mut self, event: Self::Event, timeout: Option<Instant>) -> Option<Instant> {
-        self.sync_generation();
-        match event {
-            Event::Insert(_, _) => unreachable!("inserts are sent to the worker directly"),
-            Event::Update(doc, change) => {
-                if change.generation != self.generation {
-                    return timeout;
-                }
-                if let Some(pending_change) = self.changes.get_mut(&doc) {
-                    // There is already a change waiting for this document. Coalesce: keep the
-                    // original `old_text` and advance to the latest `text`.
-                    //
-                    // We deliberately do NOT chain the observed changesets here. The index skips
-                    // ghost transactions (see `register_hooks`), so a ghost edit may have altered
-                    // the document between these two observed changes, which may leave them
-                    // non-contiguous in ways a cheap check can't catch. Instead, mark the change
-                    // dirty and recompute the changeset from the real ropes at `finish_debounce`,
-                    // i.e.  once per debounce window rather than once per keystroke.
-                    pending_change.text = change.text;
-                    pending_change.dirty = true;
-                    Some(Instant::now() + DEBOUNCE)
-                } else if !is_changeset_significant(&change.changes) {
-                    // The change is small: debounce so a burst of edits coalesces before the
-                    // index updates.
-                    self.changes.insert(doc, change);
-                    Some(Instant::now() + DEBOUNCE)
-                } else {
-                    // The change is large: update the index immediately rather than waiting out
-                    // the debounce.
-                    send(&self.coordinator, Event::Update(doc, change));
-                    timeout
-                }
-            }
-            Event::Delete(doc, text) => {
-                // If there are pending changes that haven't been indexed since the last debounce,
-                // forget them and delete the old text.
-                if let Some(change) = self.changes.remove(&doc) {
-                    send(&self.coordinator, Event::Delete(doc, change.old_text));
-                } else {
-                    send(&self.coordinator, Event::Delete(doc, text));
-                }
-                timeout
-            }
-            Event::Clear => unreachable!("clear is sent to the worker directly"),
+    fn handle_event(
+        &mut self,
+        (doc, change): Self::Event,
+        timeout: Option<Instant>,
+    ) -> Option<Instant> {
+        if self.coordinator.generation(doc) != Some(change.generation) {
+            return timeout;
+        }
+        if let Some(pending_change) = self
+            .changes
+            .get_mut(&doc)
+            .filter(|pending| pending.generation == change.generation)
+        {
+            // Keep the original text and advance to the latest text. Skipped
+            // ghost transactions can leave gaps between observed changesets, so
+            // the worker recomputes the diff once for the coalesced update.
+            pending_change.text = change.text;
+            pending_change.dirty = true;
+            Some(Instant::now() + DEBOUNCE)
+        } else if !is_changeset_significant(&change.changes) {
+            self.changes.insert(doc, change);
+            Some(Instant::now() + DEBOUNCE)
+        } else {
+            self.changes.remove(&doc);
+            self.coordinator.update(doc, change);
+            timeout
         }
     }
 
     fn finish_debounce(&mut self) {
-        self.sync_generation();
         // Recomputing a coalesced diff belongs to blocking preparation, not the
         // Tokio worker running this hook.
         for (doc, change) in self.changes.drain() {
-            send(&self.coordinator, Event::Update(doc, change));
+            self.coordinator.update(doc, change);
         }
     }
 }
@@ -234,14 +248,6 @@ struct WordIndexInner {
     words: HashMap<Word, u32>,
     generation: u64,
     snapshot: std::sync::OnceLock<Arc<Vec<Word>>>,
-}
-
-impl WordIndexInner {
-    fn clear(&mut self) {
-        std::mem::take(&mut self.words);
-        self.generation = self.generation.wrapping_add(1);
-        self.snapshot.take();
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -313,13 +319,15 @@ impl WordIndex {
                 .sum::<usize>()
                 <= 2 * 1024 * 1024
         {
-            // Publishing an obsolete snapshot is harmless: its generation will
-            // never match the current index. Canceled scans publish nothing.
-            *self.candidates.lock() = Some(CandidateCache {
+            let cache = CandidateCache {
                 generation,
                 pattern: pattern.into(),
                 words: Arc::new(matches.iter().map(|(word, _)| (*word).clone()).collect()),
-            });
+            };
+            let inner = self.inner.read();
+            if inner.generation == generation {
+                *self.candidates.lock() = Some(cache);
+            }
         }
         // Sort in bounded chunks so cancellation also interrupts ordering a
         // large result set. Merge them in score order while building labels.
@@ -352,11 +360,11 @@ impl WordIndex {
 
     fn stage_words(
         delta: &mut WordDelta,
-        text: RopeSlice,
+        window: WordWindow,
         amount: i64,
         cancel: &TaskHandle,
     ) -> bool {
-        for word in words_with_cancel(text, || cancel.is_canceled()) {
+        for word in words_with_cancel(window, || cancel.is_canceled()) {
             let word: Cow<str> = word.into();
             let word = match word {
                 Cow::Owned(s) => Word::from_string(s),
@@ -386,23 +394,32 @@ impl WordIndex {
                 if cancel.is_canceled() {
                     return None;
                 }
-                for (old_window, new_window) in
-                    changed_windows(old.slice(..), text.slice(..), changes)
-                {
+                for windows in changed_windows(old.slice(..), text.slice(..), changes) {
+                    let whole_document = windows.is_none();
+                    let (old_window, new_window) = windows.unwrap_or_else(|| {
+                        delta.clear();
+                        (
+                            WordWindow::full(old.slice(..)),
+                            WordWindow::full(text.slice(..)),
+                        )
+                    });
                     if !Self::stage_words(&mut delta, new_window, 1, cancel)
                         || !Self::stage_words(&mut delta, old_window, -1, cancel)
                     {
                         return None;
                     }
+                    if whole_document {
+                        break;
+                    }
                 }
             }
             (None, Some(text)) => {
-                if !Self::stage_words(&mut delta, text.slice(..), 1, cancel) {
+                if !Self::stage_words(&mut delta, WordWindow::full(text.slice(..)), 1, cancel) {
                     return None;
                 }
             }
             (Some(old), None) => {
-                if !Self::stage_words(&mut delta, old.slice(..), -1, cancel) {
+                if !Self::stage_words(&mut delta, WordWindow::full(old.slice(..)), -1, cancel) {
                     return None;
                 }
             }
@@ -429,6 +446,10 @@ impl WordIndex {
         if changed {
             inner.generation = inner.generation.wrapping_add(1);
             inner.snapshot.take();
+            self.candidates.lock().take();
+            if inner.words.is_empty() {
+                inner.words = HashMap::default();
+            }
         }
     }
 
@@ -453,11 +474,6 @@ impl WordIndex {
         }
     }
 
-    fn clear(&self) {
-        self.inner.write().clear();
-        self.candidates.lock().take();
-    }
-
     async fn run(self, coordinator: Coordinator, cancel: TaskHandle) {
         // These are the revisions actually committed to the index, rather than
         // the event's old text (which can contain skipped completion previews).
@@ -468,33 +484,15 @@ impl WordIndex {
                 coordinator.pending.lock().active.clear();
                 return;
             }
-            let clear = {
-                let mut pending = coordinator.pending.lock();
-                std::mem::take(&mut pending.clear)
-            };
-            if clear {
-                let previous = std::mem::take(&mut indexed);
-                let this = self.clone();
-                helix_event::spawn_cpu(move || {
-                    this.clear();
-                    drop(previous);
-                })
-                .await;
-                continue;
-            }
             while preparing.len() < helix_stdx::cpu::worker_count() {
                 let next = {
                     let mut pending = coordinator.pending.lock();
                     // One preparation per document. Other documents may bypass
                     // a queued revision which is waiting for its canceled work.
-                    let position = (!pending.clear)
-                        .then(|| {
-                            pending
-                                .order
-                                .iter()
-                                .position(|doc| !pending.active.contains_key(doc))
-                        })
-                        .flatten();
+                    let position = pending
+                        .order
+                        .iter()
+                        .position(|doc| !pending.active.contains_key(doc));
                     position.map(|position| {
                         let doc = pending.order.remove(position).unwrap();
                         let event = pending.events.remove(&doc).unwrap();
@@ -509,8 +507,8 @@ impl WordIndex {
                 };
                 let old = indexed.get(&doc).cloned();
                 let (text, changes) = match event {
-                    Event::Insert(_, text) => (Some(text), None),
-                    Event::Update(_, change) => {
+                    Event::Insert(text) => (Some(text), None),
+                    Event::Update(change) => {
                         let changes = (!change.dirty
                             && old
                                 .as_ref()
@@ -518,8 +516,7 @@ impl WordIndex {
                         .then_some(change.changes);
                         (Some(change.text), changes)
                     }
-                    Event::Delete(_, _) => (None, None),
-                    Event::Clear => unreachable!(),
+                    Event::Delete => (None, None),
                 };
                 let work_text = text.clone();
                 let work_handle = handle.clone();
@@ -582,28 +579,73 @@ impl WordIndex {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WordWindow<'a> {
+    text: RopeSlice<'a>,
+    left_continues: bool,
+    right_continues: bool,
+}
+
+impl<'a> WordWindow<'a> {
+    fn full(text: RopeSlice<'a>) -> Self {
+        Self {
+            text,
+            left_continues: false,
+            right_continues: false,
+        }
+    }
+
+    fn around(text: RopeSlice<'a>, edit: Range<usize>) -> Option<Self> {
+        let start = ensure_grapheme_boundary_prev(text, edit.start.saturating_sub(MAX_WORD_LEN));
+        let end =
+            ensure_grapheme_boundary_next(text, (edit.end + MAX_WORD_LEN).min(text.len_chars()));
+        // A single cluster can extend farther than the padding. If it reaches
+        // from the edit to an open edge, a word just beyond the window may
+        // depend on that cluster, so reindex the whole document.
+        if (start != 0 && next_grapheme_boundary(text, start) >= edit.start)
+            || (end != text.len_chars() && prev_grapheme_boundary(text, end) <= edit.end)
+        {
+            return None;
+        }
+        // The character just before the slice can be a combining mark or a
+        // joiner. Classify the preceding cluster by its first character.
+        let left_continues =
+            start != 0 && char_is_word(text.char(prev_grapheme_boundary(text, start)));
+        let right_continues = text.get_char(end).is_some_and(char_is_word);
+        Some(Self {
+            text: text.slice(start..end),
+            left_continues,
+            right_continues,
+        })
+    }
+
+    fn contains_word(self, start: usize, end: usize) -> bool {
+        !(self.left_continues && start == 0 || self.right_continues && end == self.text.len_bytes())
+    }
+}
+
 /// Extracts indexable words from a rope slice.
 ///
 /// A word is a run of grapheme clusters whose first character is a
-/// w[word character][char_is_word], spanning at least [`MIN_WORD_GRAPHEMES`] clusters and at
+/// [word character][char_is_word], spanning at least [`MIN_WORD_GRAPHEMES`] clusters and at
 /// most [`MAX_WORD_LEN`] chars. All other text is skipped.
 ///
 /// ASCII slices use byte runs; Unicode slices retain a forward grapheme scan.
 /// Only emitted words seek into the rope, keeping extraction roughly linear.
 #[cfg(any(test, feature = "bench"))]
 fn words(text: RopeSlice) -> impl Iterator<Item = RopeSlice> {
-    words_with_cancel(text, || false)
+    words_with_cancel(WordWindow::full(text), || false)
 }
 
 fn words_with_cancel(
-    text: RopeSlice<'_>,
+    window: WordWindow<'_>,
     mut is_canceled: impl FnMut() -> bool,
 ) -> impl Iterator<Item = RopeSlice<'_>> {
     // Validate the entire slice before using byte boundaries: an ASCII run can
     // belong to a Unicode grapheme whose combining marks are in the next chunk.
     let mut ascii = Some(true);
     let mut checked = CANCEL_CHECK_INTERVAL;
-    for chunk in text.chunks() {
+    for chunk in window.text.chunks() {
         if checked >= CANCEL_CHECK_INTERVAL {
             if is_canceled() {
                 ascii = None;
@@ -618,8 +660,8 @@ fn words_with_cancel(
         checked += chunk.len();
     }
     match ascii {
-        Some(true) => Words::Ascii(ascii_words_with_cancel(text, is_canceled)),
-        Some(false) => Words::Unicode(unicode_words_with_cancel(text, is_canceled)),
+        Some(true) => Words::Ascii(ascii_words_with_cancel(window, is_canceled)),
+        Some(false) => Words::Unicode(unicode_words_with_cancel(window, is_canceled)),
         None => Words::Canceled,
     }
 }
@@ -647,10 +689,16 @@ where
 }
 
 fn ascii_words_with_cancel(
-    text: RopeSlice<'_>,
+    window: WordWindow<'_>,
     mut is_canceled: impl FnMut() -> bool,
 ) -> impl Iterator<Item = RopeSlice<'_>> {
+    let text = window.text;
     let mut blocks = text.chunks().flat_map(|chunk| chunk.as_bytes().chunks(32));
+    let qualify = move |begin, end| {
+        ((MIN_WORD_GRAPHEMES..=MAX_WORD_LEN).contains(&(end - begin))
+            && window.contains_word(begin, end))
+        .then(|| text.byte_slice(begin..end))
+    };
     let mut start = None;
     let mut base = 0;
     let mut offset = 0;
@@ -671,11 +719,7 @@ fn ascii_words_with_cancel(
                 }
                 let Some(bytes) = blocks.next() else {
                     done = true;
-                    return start.take().and_then(|begin| {
-                        (MIN_WORD_GRAPHEMES..=MAX_WORD_LEN)
-                            .contains(&(base - begin))
-                            .then(|| text.byte_slice(begin..base))
-                    });
+                    return start.take().and_then(|begin| qualify(begin, base));
                 };
                 len = bytes.len();
                 offset = 0;
@@ -699,8 +743,8 @@ fn ascii_words_with_cancel(
             if word {
                 start.get_or_insert(end);
             } else if let Some(begin) = start.take() {
-                if (MIN_WORD_GRAPHEMES..=MAX_WORD_LEN).contains(&(end - begin)) {
-                    return Some(text.byte_slice(begin..end));
+                if let Some(word) = qualify(begin, end) {
+                    return Some(word);
                 }
             }
         }
@@ -709,9 +753,10 @@ fn ascii_words_with_cancel(
 }
 
 fn unicode_words_with_cancel(
-    text: RopeSlice<'_>,
+    window: WordWindow<'_>,
     mut is_canceled: impl FnMut() -> bool,
 ) -> impl Iterator<Item = RopeSlice<'_>> {
+    let text = window.text;
     let mut graphemes = text.grapheme_indices();
     // The in-progress word run: the byte offset of its first cluster, its length in chars, and the
     // number of graphemes it spans. `graphemes_len == 0` means we are between words.
@@ -722,8 +767,10 @@ fn unicode_words_with_cancel(
 
     // Yields `text[start_byte..end_byte]` if that run satisfies the length bounds.
     let qualify = move |start_byte, end_byte, char_len, graphemes_len| {
-        (graphemes_len >= MIN_WORD_GRAPHEMES && char_len <= MAX_WORD_LEN)
-            .then(|| text.byte_slice(start_byte..end_byte))
+        (graphemes_len >= MIN_WORD_GRAPHEMES
+            && char_len <= MAX_WORD_LEN
+            && window.contains_word(start_byte, end_byte))
+        .then(|| text.byte_slice(start_byte..end_byte))
     };
 
     iter::from_fn(move || {
@@ -767,11 +814,12 @@ fn unicode_words_with_cancel(
 /// deletion of "foo" surrounded by large retain sections would give a longer window into the
 /// `old_text` and shorter window of `new_text`. Vice-versa for an insertion. A full replacement
 /// of a word though would give two slices of the same size.
+/// A yielded `None` means a grapheme reaches beyond the bounded edit context.
 fn changed_windows<'a>(
     old_text: RopeSlice<'a>,
     new_text: RopeSlice<'a>,
     changes: &'a ChangeSet,
-) -> impl Iterator<Item = (RopeSlice<'a>, RopeSlice<'a>)> {
+) -> impl Iterator<Item = Option<(WordWindow<'a>, WordWindow<'a>)>> {
     use helix_core::Operation::*;
 
     let mut operations = changes.changes().iter().peekable();
@@ -805,12 +853,10 @@ fn changed_windows<'a>(
             }
         }
 
-        let old_window = old_start.saturating_sub(MAX_WORD_LEN)
-            ..(old_pos + MAX_WORD_LEN).min(old_text.len_chars());
-        let new_window = new_start.saturating_sub(MAX_WORD_LEN)
-            ..(new_pos + MAX_WORD_LEN).min(new_text.len_chars());
-
-        return Some((old_text.slice(old_window), new_text.slice(new_window)));
+        return Some(
+            WordWindow::around(old_text, old_start..old_pos)
+                .zip(WordWindow::around(new_text, new_start..new_pos)),
+        );
     })
 }
 
@@ -831,29 +877,23 @@ fn is_changeset_significant(changes: &ChangeSet) -> bool {
 }
 
 pub(crate) fn register_hooks(handlers: &Handlers) {
-    let coordinator = handlers.word_index.coordinator.clone();
-    register_hook!(move |event: &mut DocumentDidOpen<'_>| {
-        let doc = doc!(event.editor, &event.doc);
-        if doc.word_completion_enabled() {
-            send(&coordinator, Event::Insert(doc.id(), doc.text().clone()));
-        }
-        Ok(())
-    });
-
     let tx = handlers.word_index.hook.clone();
     let coordinator = handlers.word_index.coordinator.clone();
     register_hook!(move |event: &mut DocumentDidChange<'_>| {
-        if !event.ghost_transaction && event.doc.word_completion_enabled() {
+        if event.ghost_transaction {
+            return Ok(());
+        }
+        if let Some(generation) = coordinator.generation(event.doc.id()) {
             helix_event::send_blocking(
                 &tx,
-                Event::Update(
+                (
                     event.doc.id(),
                     Change {
                         old_text: event.old_text.clone(),
                         text: event.doc.text().clone(),
                         changes: event.changes.clone(),
                         dirty: false,
-                        generation: coordinator.pending.lock().generation,
+                        generation,
                     },
                 ),
             );
@@ -861,31 +901,20 @@ pub(crate) fn register_hooks(handlers: &Handlers) {
         Ok(())
     });
 
-    let tx = handlers.word_index.hook.clone();
     register_hook!(move |event: &mut DocumentDidClose<'_>| {
-        if event.doc.word_completion_enabled() {
-            helix_event::send_blocking(
-                &tx,
-                Event::Delete(event.doc.id(), event.doc.text().clone()),
-            );
-        }
+        event.editor.handlers.word_index.remove(event.doc.id());
         Ok(())
     });
 
-    let coordinator = handlers.word_index.coordinator.clone();
     register_hook!(move |event: &mut ConfigDidChange<'_>| {
-        // The feature has been turned off. Clear the index and reclaim any used memory.
-        if event.old.word_completion.enable && !event.new.word_completion.enable {
-            send(&coordinator, Event::Clear);
-        }
-
-        // The feature has been turned on. Index open documents.
-        if !event.old.word_completion.enable && event.new.word_completion.enable {
-            for doc in event.editor.documents() {
-                if doc.word_completion_enabled() {
-                    send(&coordinator, Event::Insert(doc.id(), doc.text().clone()));
-                }
-            }
+        // Trigger length only affects requests. The index's word-length limit
+        // is fixed, so only a change in enablement affects membership.
+        if event.old.word_completion.enable != event.new.word_completion.enable {
+            event
+                .editor
+                .handlers
+                .word_index
+                .reconcile_documents(event.editor.documents());
         }
 
         Ok(())
@@ -914,7 +943,11 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+    use arc_swap::ArcSwap;
+    use helix_core::{syntax, Transaction};
     use quickcheck::{Arbitrary, Gen};
+
+    use crate::editor::Config;
 
     #[test]
     fn refined_matches_preserve_unicode_case_rules_and_follow_index_updates() {
@@ -933,9 +966,14 @@ mod tests {
                     .collect();
             assert_eq!(actual, expected);
         }
-        index.add_document(&Rope::from_str("alphonse"), &controller.restart());
+        let alphonse = Rope::from_str("alphonse");
+        let cancel = controller.restart();
+        index.add_document(&alphonse, &cancel);
         assert!(index.matches("alph").contains(&"alphonse".into()));
-        index.clear();
+        for removed in [&text, &alphonse] {
+            index
+                .apply_delta(WordIndex::prepare_delta(Some(removed), None, None, &cancel).unwrap());
+        }
         assert!(index.matches("alph").is_empty());
         assert!(index.candidates.lock().as_ref().unwrap().words.is_empty());
         let cancel = controller.restart();
@@ -994,14 +1032,15 @@ mod tests {
         ] {
             let rope = Rope::from_str(&input);
             for text in [rope.slice(..), rope.slice(1..rope.len_chars())] {
-                let expected: Vec<_> = unicode_words_with_cancel(text, || false).collect();
+                let expected: Vec<_> =
+                    unicode_words_with_cancel(WordWindow::full(text), || false).collect();
                 assert_eq!(words(text).collect::<Vec<_>>(), expected);
             }
         }
     }
 
     #[tokio::test]
-    async fn concurrent_preparations_cancel_before_clear_and_new_revisions() {
+    async fn concurrent_preparations_cancel_on_removal_and_new_revisions() {
         if helix_stdx::cpu::worker_count() < 2 {
             return;
         }
@@ -1012,8 +1051,8 @@ mod tests {
         let first = DocumentId::new(1);
         let second = DocumentId::new(2);
         let large = Rope::from_str(&"shared résumés repeated\n".repeat(100_000));
-        send(&coordinator, Event::Insert(first, large.clone()));
-        send(&coordinator, Event::Insert(second, large));
+        coordinator.set_membership(first, Some(&large));
+        coordinator.set_membership(second, Some(&large));
         tokio::time::timeout(Duration::from_secs(5), async {
             while coordinator.pending.lock().active.len() != 2 {
                 tokio::task::yield_now().await;
@@ -1021,20 +1060,11 @@ mod tests {
         })
         .await
         .unwrap();
-        send(
-            &coordinator,
-            Event::Update(first, build_change("ghost", "shared newest")),
-        );
-        send(&coordinator, Event::Delete(second, Rope::new()));
-        send(&coordinator, Event::Clear);
-        send(
-            &coordinator,
-            Event::Insert(first, Rope::from_str("shared final")),
-        );
-        send(
-            &coordinator,
-            Event::Insert(second, Rope::from_str("shared second")),
-        );
+        coordinator.update(first, build_change("ghost", "shared newest"));
+        coordinator.remove(first);
+        coordinator.remove(second);
+        coordinator.set_membership(first, Some(&Rope::from_str("shared final")));
+        coordinator.set_membership(second, Some(&Rope::from_str("shared second")));
         let expected = std::collections::HashMap::from([
             ("shared".into(), 2),
             ("final".into(), 1),
@@ -1056,7 +1086,7 @@ mod tests {
         for input in ["a".repeat(100_000), " ".repeat(100_000)] {
             let text = Rope::from_str(&input);
             let mut checks = 0;
-            let mut scan = words_with_cancel(text.slice(..), || {
+            let mut scan = words_with_cancel(WordWindow::full(text.slice(..)), || {
                 checks += 1;
                 checks >= 2
             });
@@ -1083,43 +1113,38 @@ mod tests {
     }
 
     #[test]
-    fn clear_discards_debounced_and_already_queued_old_generation_events() {
+    fn reenrollment_discards_debounced_and_queued_updates_from_old_membership() {
         let coordinator = Coordinator::default();
         let mut hook = Hook {
             changes: HashMap::default(),
             coordinator: coordinator.clone(),
-            generation: 0,
         };
         let doc = DocumentId::default();
-        hook.handle_event(Event::Update(doc, build_change("before", "after")), None);
+        coordinator.set_membership(doc, Some(&Rope::from_str("before")));
+        hook.handle_event((doc, build_change("before", "after")), None);
         let queued_old = build_change("after", "stale");
-        send(&coordinator, Event::Clear);
-        hook.handle_event(Event::Update(doc, queued_old), None);
+        coordinator.remove(doc);
+        coordinator.set_membership(doc, Some(&Rope::from_str("fresh")));
+        hook.handle_event((doc, queued_old), None);
         hook.finish_debounce();
-        assert!(coordinator.pending.lock().events.is_empty());
+        assert!(matches!(
+            coordinator.pending.lock().events.get(&doc),
+            Some(Event::Insert(text)) if text == &Rope::from_str("fresh")
+        ));
     }
 
     #[tokio::test]
-    async fn latest_revisions_close_and_clear_converge_to_exact_counts() {
+    async fn latest_revisions_close_and_reenrollment_converge_to_exact_counts() {
         let coordinator = Coordinator::default();
         let index = WordIndex::default();
         let mut cancel = TaskController::new();
         let task = tokio::spawn(index.clone().run(coordinator.clone(), cancel.restart()));
         let first = DocumentId::new(1);
         let second = DocumentId::new(2);
-        send(
-            &coordinator,
-            Event::Insert(first, Rope::from_str("shared alpha")),
-        );
-        send(
-            &coordinator,
-            Event::Insert(second, Rope::from_str("shared bravo")),
-        );
+        coordinator.set_membership(first, Some(&Rope::from_str("shared alpha")));
+        coordinator.set_membership(second, Some(&Rope::from_str("shared bravo")));
         for _ in 0..1000 {
-            send(
-                &coordinator,
-                Event::Update(first, build_change("ghost ignored", "shared omega")),
-            );
+            coordinator.update(first, build_change("ghost ignored", "shared omega"));
         }
         assert_eq!(coordinator.pending.lock().events.len(), 2);
         let expected = std::collections::HashMap::from([
@@ -1134,10 +1159,7 @@ mod tests {
         })
         .await
         .unwrap();
-        send(
-            &coordinator,
-            Event::Delete(second, Rope::from_str("ghost close text")),
-        );
+        coordinator.remove(second);
         let expected =
             std::collections::HashMap::from([("shared".to_owned(), 1), ("omega".to_owned(), 1)]);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1147,11 +1169,8 @@ mod tests {
         })
         .await
         .unwrap();
-        send(&coordinator, Event::Clear);
-        send(
-            &coordinator,
-            Event::Insert(first, Rope::from_str("final shared")),
-        );
+        coordinator.remove(first);
+        coordinator.set_membership(first, Some(&Rope::from_str("final shared")));
         let expected =
             std::collections::HashMap::from([("shared".to_owned(), 1), ("final".to_owned(), 1)]);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1163,6 +1182,106 @@ mod tests {
         .unwrap();
         cancel.cancel();
         task.await.unwrap();
+    }
+
+    fn membership_document(
+        id: usize,
+        text: &str,
+        config: Arc<ArcSwap<Config>>,
+        loader: Arc<ArcSwap<syntax::Loader>>,
+    ) -> Document {
+        let mut doc = Document::from(Rope::from_str(text), None, config, loader);
+        doc.id = DocumentId::new(id);
+        doc
+    }
+
+    fn membership_loader() -> Arc<ArcSwap<syntax::Loader>> {
+        let config = toml::from_str(
+            r#"
+            [[language]]
+            name = "index-disabled-test"
+            scope = "source.index-disabled-test"
+            file-types = []
+            word-completion = { enable = false }
+
+            [[language]]
+            name = "index-enabled-test"
+            scope = "source.index-enabled-test"
+            file-types = []
+            word-completion = { enable = true }
+            "#,
+        )
+        .unwrap();
+        Arc::new(ArcSwap::from_pointee(syntax::Loader::new(config).unwrap()))
+    }
+
+    async fn assert_counts(index: &WordIndex, counts: &[(&str, u32)]) {
+        let expected = counts
+            .iter()
+            .map(|&(word, count)| (word.to_owned(), count))
+            .collect::<std::collections::HashMap<_, _>>();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while index.counts() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("index did not converge to the expected counts");
+    }
+
+    #[tokio::test]
+    async fn language_override_and_close_remove_only_that_documents_words() {
+        let handler = Handler::spawn();
+        let config = Arc::new(ArcSwap::from_pointee(Config::default()));
+        let loader = membership_loader();
+        let mut first = membership_document(1, "shared alpha", config.clone(), loader.clone());
+        let mut second = membership_document(2, "shared bravo", config, loader.clone());
+        handler.track(&mut first);
+        handler.track(&mut second);
+        assert_counts(&handler.index, &[("shared", 2), ("alpha", 1), ("bravo", 1)]).await;
+
+        first
+            .set_language_by_language_id("index-disabled-test", &loader.load())
+            .unwrap();
+        assert_counts(&handler.index, &[("shared", 1), ("bravo", 1)]).await;
+
+        first.set_language(None, &loader.load());
+        assert_counts(&handler.index, &[("shared", 2), ("alpha", 1), ("bravo", 1)]).await;
+        first
+            .set_language_by_language_id("index-disabled-test", &loader.load())
+            .unwrap();
+        handler.remove(first.id());
+        drop(first);
+        assert_counts(&handler.index, &[("shared", 1), ("bravo", 1)]).await;
+
+        handler.remove(second.id());
+        assert_counts(&handler.index, &[]).await;
+    }
+
+    #[tokio::test]
+    async fn global_disable_preserves_explicitly_enabled_languages() {
+        let handler = Handler::spawn();
+        let config = Arc::new(ArcSwap::from_pointee(Config::default()));
+        let loader = membership_loader();
+        let mut first = membership_document(1, "shared alpha", config.clone(), loader.clone());
+        let mut second = membership_document(2, "shared bravo", config.clone(), loader.clone());
+        second
+            .set_language_by_language_id("index-enabled-test", &loader.load())
+            .unwrap();
+        handler.track(&mut first);
+        handler.track(&mut second);
+        assert_counts(&handler.index, &[("shared", 2), ("alpha", 1), ("bravo", 1)]).await;
+
+        let original = config.load_full();
+        let mut disabled = (*original).clone();
+        disabled.word_completion.enable = false;
+        config.store(Arc::new(disabled));
+        handler.reconcile_documents([&first, &second]);
+        assert_counts(&handler.index, &[("shared", 1), ("bravo", 1)]).await;
+
+        config.store(original);
+        handler.reconcile_documents([&first, &second]);
+        assert_counts(&handler.index, &[("shared", 2), ("alpha", 1), ("bravo", 1)]).await;
     }
 
     #[track_caller]
@@ -1211,6 +1330,101 @@ mod tests {
         assert_diff("one foo three", "one fooo three", ["foo"], ["fooo"]);
     }
 
+    #[test]
+    fn clipped_runs_cannot_remove_another_documents_fifty_character_word() {
+        let shared_word = "a".repeat(MAX_WORD_LEN);
+        let first = Rope::from_str(&shared_word);
+        let mut cancel = TaskController::new();
+        let handle = cancel.restart();
+
+        for at_start in [true, false] {
+            let index = WordIndex::default();
+            let second = Rope::from_str(&"a".repeat(MAX_WORD_LEN + 1));
+            index.add_document(&first, &handle);
+            index.add_document(&second, &handle);
+            let expected = std::collections::HashMap::from([(shared_word.clone(), 1)]);
+
+            let insert_at = if at_start { 0 } else { second.len_chars() };
+            let append = Transaction::change(
+                &second,
+                std::iter::once((insert_at, insert_at, Some("a".into()))),
+            );
+            let mut longer = second.clone();
+            assert!(append.apply(&mut longer));
+            index.update_document(&second, &longer, append.changes(), &handle);
+            assert_eq!(index.counts(), expected);
+
+            let delete_at = if at_start { 0 } else { longer.len_chars() - 1 };
+            let remove =
+                Transaction::change(&longer, std::iter::once((delete_at, delete_at + 1, None)));
+            let mut shorter = longer.clone();
+            assert!(remove.apply(&mut shorter));
+            index.update_document(&longer, &shorter, remove.changes(), &handle);
+            assert_eq!(index.counts(), expected);
+        }
+    }
+
+    #[test]
+    fn incremental_word_counts_match_full_index_across_word_boundaries() {
+        let mut cancel = TaskController::new();
+        let handle = cancel.restart();
+        for unit in ["a", "한", "e\u{301}", "क्ष"] {
+            for count in [4, MAX_WORD_LEN / unit.chars().count(), MAX_WORD_LEN + 1] {
+                let word = unit.repeat(count);
+                let old = Rope::from_str(&format!("alpha {word} bravo {word}"));
+                let start = "alpha ".len();
+                let word_len = word.chars().count();
+                for pos in start..=start + word_len {
+                    for (delete, insert) in [(0, "a"), (0, "\u{301}"), (0, " "), (1, ""), (2, "한")]
+                    {
+                        let end = (pos + delete).min(old.len_chars());
+                        let edit = Transaction::change(
+                            &old,
+                            std::iter::once((
+                                pos,
+                                end,
+                                (!insert.is_empty()).then(|| insert.into()),
+                            )),
+                        );
+                        let mut new = old.clone();
+                        assert!(edit.apply(&mut new));
+                        let incremental = WordIndex::default();
+                        incremental.add_document(&old, &handle);
+                        incremental.update_document(&old, &new, edit.changes(), &handle);
+                        let fresh = WordIndex::default();
+                        fresh.add_document(&new, &handle);
+                        assert_eq!(
+                            incremental.counts(),
+                            fresh.counts(),
+                            "{unit:?} repeated {count} times, {pos}..{end} replaced by {insert:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grapheme_crossing_a_window_edge_can_change_a_word_beyond_it() {
+        let mut cancel = TaskController::new();
+        let handle = cancel.restart();
+        for marks in [MAX_WORD_LEN, MAX_WORD_LEN + 10] {
+            let old = Rope::from_str(&format!("😀{}hello", "\u{301}".repeat(marks)));
+            let edit = Transaction::change(&old, std::iter::once((0, 1, Some("a".into()))));
+            let mut new = old.clone();
+            assert!(edit.apply(&mut new));
+
+            let index = WordIndex::default();
+            index.add_document(&old, &handle);
+            assert_eq!(
+                index.counts(),
+                std::collections::HashMap::from([("hello".into(), 1)])
+            );
+            index.update_document(&old, &new, edit.changes(), &handle);
+            assert!(index.counts().is_empty());
+        }
+    }
+
     fn build_change(old: &str, new: &str) -> Change {
         let old_text = Rope::from_str(old);
         let text = Rope::from_str(new);
@@ -1234,16 +1448,16 @@ mod tests {
         let mut hook = Hook {
             changes: HashMap::default(),
             coordinator,
-            generation: 0,
         };
         let doc = DocumentId::default();
+        observed.set_membership(doc, Some(&Rope::new()));
         for (old, new) in observations {
-            hook.handle_event(Event::Update(doc, build_change(old, new)), None);
+            hook.handle_event((doc, build_change(old, new)), None);
         }
         hook.finish_debounce();
         let event = observed.pending.lock().events.remove(&doc);
         match event {
-            Some(Event::Update(_, mut change)) => {
+            Some(Event::Update(mut change)) => {
                 if change.dirty {
                     change.changes = compare_ropes(&change.old_text, &change.text)
                         .changes()

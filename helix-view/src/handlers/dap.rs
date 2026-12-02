@@ -3,11 +3,11 @@ use crate::{align_view, Align, Editor};
 use anyhow::bail;
 use dap::requests::DisconnectArguments;
 use dap::requests::ThreadsArguments;
-use helix_core::Selection;
+use helix_core::{syntax::config::DebugAdapterConfig, Selection};
 use helix_dap::{
     self as dap, registry::DebugAdapterId, ConnectionType, Payload, Request, ThreadId,
 };
-use log::{error, warn};
+use log::warn;
 use serde_json::{json, Value};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -51,7 +51,36 @@ pub fn select_thread_id(editor: &mut Editor, thread_id: ThreadId, force: bool) {
     }
 }
 
+pub(crate) struct ParentRequest {
+    id: DebugAdapterId,
+    seq: u64,
+    guard: dap::RequestGuard,
+}
+
+impl ParentRequest {
+    fn reply(self, editor: &Editor, result: dap::Result<Value>) {
+        if self.guard.is_current() {
+            if let Some(client) = editor.debug_adapters.get_client(self.id) {
+                tokio::spawn(client.reply(self.seq, "startDebugging", result));
+            }
+        }
+    }
+}
+
 pub(crate) enum PreparedDap {
+    Started {
+        id: DebugAdapterId,
+        result: dap::Result<dap::registry::StartedClient>,
+        request: ConnectionType,
+        args: Value,
+        parent: Option<ParentRequest>,
+    },
+    Launched {
+        id: DebugAdapterId,
+        guard: dap::RequestGuard,
+        result: dap::Result<Value>,
+        parent: Option<ParentRequest>,
+    },
     Breakpoints {
         id: DebugAdapterId,
         path: PathBuf,
@@ -164,6 +193,111 @@ fn run_in_terminal(
 }
 
 impl Editor {
+    pub fn start_debug_adapter(
+        &mut self,
+        socket: Option<std::net::SocketAddr>,
+        config: DebugAdapterConfig,
+        request: ConnectionType,
+        args: Value,
+    ) -> DebugAdapterId {
+        self.debug_adapters.cancel_startup();
+        self.set_status("Starting debug adapter...");
+        self.prepare_debug_adapter(socket, config, request, args, None)
+    }
+
+    fn prepare_debug_adapter(
+        &mut self,
+        socket: Option<std::net::SocketAddr>,
+        config: DebugAdapterConfig,
+        request: ConnectionType,
+        args: Value,
+        parent: Option<ParentRequest>,
+    ) -> DebugAdapterId {
+        let supports_terminal = self.config().terminal.is_some();
+        let (id, start) = self
+            .debug_adapters
+            .reserve_start(socket, config, supports_terminal);
+        self.dap_tasks.push(tokio::spawn(async move {
+            let result = if let Some(parent) = &parent {
+                tokio::select! {
+                    biased;
+                    _ = parent.guard.canceled() => None,
+                    result = start => result,
+                }
+            } else {
+                start.await
+            };
+            Some(PreparedDap::Started {
+                id,
+                result: result.unwrap_or(Err(dap::Error::StreamClosed)),
+                request,
+                args,
+                parent,
+            })
+        }));
+        id
+    }
+
+    fn start_child_debug_adapter(
+        &mut self,
+        id: DebugAdapterId,
+        seq: u64,
+        arguments: dap::requests::StartDebuggingArguments,
+    ) -> dap::Result<()> {
+        let parent = self
+            .debug_adapters
+            .get_client(id)
+            .ok_or(dap::Error::StreamClosed)?;
+        let socket = parent
+            .socket
+            .ok_or_else(|| anyhow::anyhow!("Child debugger requires a TCP parent"))?;
+        let config = parent
+            .config
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Parent debugger has no configuration"))?;
+        let guard = parent.session_guard();
+        self.prepare_debug_adapter(
+            Some(socket),
+            config,
+            arguments.request,
+            arguments.configuration,
+            Some(ParentRequest { id, seq, guard }),
+        );
+        Ok(())
+    }
+
+    fn launch_debug_adapter(
+        &mut self,
+        id: DebugAdapterId,
+        request: ConnectionType,
+        args: Value,
+        parent: Option<ParentRequest>,
+    ) {
+        use futures_util::future::Either;
+        let client = self
+            .debug_adapters
+            .get_client_mut(id)
+            .expect("newly registered adapter");
+        let call = match request {
+            ConnectionType::Launch => Either::Left(client.launch(args)),
+            ConnectionType::Attach => Either::Right(client.attach(args)),
+        };
+        let guard = client.session_guard();
+        self.dap_tasks.push(tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = guard.canceled() => Err(dap::Error::StreamClosed),
+                result = call => result,
+            };
+            Some(PreparedDap::Launched {
+                id,
+                guard,
+                result,
+                parent,
+            })
+        }));
+    }
+
     pub fn sync_breakpoints(&mut self, id: DebugAdapterId, path: PathBuf) -> anyhow::Result<()> {
         let Some(debugger) = self.debug_adapters.get_client_mut(id) else {
             return Ok(());
@@ -251,6 +385,68 @@ impl Editor {
 
     pub(crate) fn apply_prepared_dap(&mut self, prepared: PreparedDap) -> bool {
         match prepared {
+            PreparedDap::Started {
+                id,
+                result,
+                request,
+                args,
+                parent,
+            } => {
+                if parent.as_ref().is_some_and(|p| !p.guard.is_current()) {
+                    self.debug_adapters.remove_client(id);
+                    return false;
+                }
+                match self.debug_adapters.finish_start(id, result) {
+                    None => {
+                        if let Some(parent) = parent {
+                            parent.reply(self, Err(dap::Error::StreamClosed));
+                        }
+                        return false;
+                    }
+                    Some(Err(err)) => {
+                        self.set_error(format!("Failed to start debug adapter: {err}"));
+                        if let Some(parent) = parent {
+                            parent.reply(self, Err(err));
+                        }
+                    }
+                    Some(Ok(id)) => {
+                        if parent.is_none() {
+                            self.debug_adapters.set_active_client(id);
+                        }
+                        self.launch_debug_adapter(id, request, args, parent);
+                    }
+                }
+            }
+            PreparedDap::Launched {
+                id,
+                guard,
+                result,
+                parent,
+            } => {
+                let current = guard.is_current();
+                let result = if current {
+                    result
+                } else {
+                    Err(dap::Error::StreamClosed)
+                };
+                if current {
+                    if let Err(err) = &result {
+                        self.set_error(format!("Failed to start debugging session: {err}"));
+                        if self
+                            .debug_adapters
+                            .get_active_client()
+                            .is_some_and(|active| active.id() == id)
+                        {
+                            self.debug_adapters.unset_active_client();
+                        }
+                        self.debug_adapters.remove_client(id);
+                    }
+                }
+                if let Some(parent) = parent {
+                    parent.reply(self, result.map(|_| json!({"success": true})));
+                }
+                return current;
+            }
             PreparedDap::Breakpoints {
                 id,
                 path,
@@ -758,69 +954,15 @@ impl Editor {
                         reply.map(|response| json!(response))
                     }
                     Ok(Request::StartDebugging(arguments)) => {
-                        let debugger = match self.debug_adapters.get_client_mut(id) {
-                            Some(debugger) => debugger,
-                            None => {
-                                self.set_error("No active debugger found.");
-                                return true;
-                            }
-                        };
-                        // Currently we only support starting a child debugger if the parent is using the TCP transport
-                        let socket = match debugger.socket {
-                            Some(socket) => socket,
-                            None => {
-                                self.set_error("Child debugger can only be started if the parent debugger is using TCP transport.");
-                                return true;
-                            }
-                        };
-
-                        let config = match debugger.config.clone() {
-                            Some(config) => config,
-                            None => {
-                                error!("No configuration found for the debugger.");
-                                return true;
-                            }
-                        };
-
-                        let supports_run_in_terminal = self.config().terminal.is_some();
-                        let result = self.debug_adapters.start_client(
-                            Some(socket),
-                            &config,
-                            supports_run_in_terminal,
-                        );
-
-                        let client_id = match result {
-                            Ok(child) => child,
+                        match self.start_child_debug_adapter(id, request.seq, arguments) {
+                            // Reply after the child has initialized and launched. The parent
+                            // and child can both send events while this request is pending.
+                            Ok(()) => return true,
                             Err(err) => {
-                                self.set_error(format!(
-                                    "Failed to create child debugger: {:?}",
-                                    err
-                                ));
-                                return true;
+                                self.set_error(format!("Failed to create child debugger: {err}"));
+                                Err(err)
                             }
-                        };
-
-                        let client = match self.debug_adapters.get_client_mut(client_id) {
-                            Some(child) => child,
-                            None => {
-                                self.set_error("Failed to get child debugger.");
-                                return true;
-                            }
-                        };
-
-                        let relaunch_resp = if let ConnectionType::Launch = arguments.request {
-                            client.launch(arguments.configuration).await
-                        } else {
-                            client.attach(arguments.configuration).await
-                        };
-                        if let Err(err) = relaunch_resp {
-                            self.set_error(format!("Failed to start debugging session: {:?}", err));
-                            return true;
                         }
-
-                        Ok(json!({
-                            "success": true,
-                        }))
                     }
                     Err(err) => Err(err),
                 };

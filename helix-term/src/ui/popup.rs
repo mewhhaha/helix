@@ -186,7 +186,7 @@ impl<T: Component> Popup<T> {
 
         width = width.min(MAX_WIDTH);
         let height = if render_borders {
-            (child_height + 2).min(MAX_HEIGHT)
+            child_height.saturating_add(2).min(MAX_HEIGHT)
         } else {
             child_height.min(MAX_HEIGHT)
         };
@@ -333,7 +333,7 @@ impl<T: Component> Component for Popup<T> {
         } else {
             cx.editor.theme.get("ui.popup")
         };
-        surface.clear_with(area, background);
+        surface.clear_with_wide_edges(area, background);
 
         let mut inner = area;
         if render_borders {
@@ -343,11 +343,9 @@ impl<T: Component> Component for Popup<T> {
         let border = usize::from(render_borders);
 
         let max_offset = child_height.saturating_sub(inner.height) as usize;
-        let half_page_size = (inner.height / 2) as usize;
-        let scroll = max_offset.min(self.scroll_half_pages * half_page_size);
-        self.scroll_half_pages = scroll
-            .checked_div(half_page_size)
-            .unwrap_or(self.scroll_half_pages);
+        let half_page_size = usize::from((inner.height / 2).max(1));
+        let scroll = max_offset.min(self.scroll_half_pages.saturating_mul(half_page_size));
+        self.scroll_half_pages = scroll.div_ceil(half_page_size);
         cx.scroll = Some(scroll);
         self.contents.render(inner, surface, cx);
 

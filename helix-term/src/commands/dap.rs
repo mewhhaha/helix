@@ -158,14 +158,17 @@ pub fn dap_start_impl(
         .and_then(|config| config.debugger.as_ref())
         .ok_or_else(|| anyhow!("No debug adapter available for language"))?;
 
-    let supports_run_in_terminal = cx.editor.config().terminal.is_some();
-    let id = cx
-        .editor
-        .debug_adapters
-        .start_client(socket, config, supports_run_in_terminal)
-        .map_err(|e| anyhow!("Failed to start debug client: {}", e))?;
+    if socket.is_none() {
+        if config.command.is_empty() {
+            bail!("No command configured for debug adapter '{}'", config.name);
+        }
+        match config.transport.as_str() {
+            "tcp" if config.port_arg.is_none() => bail!("TCP debug adapter requires a port-arg"),
+            "tcp" | "stdio" => {}
+            other => bail!("Unsupported debug adapter transport '{other}'"),
+        }
+    }
 
-    // TODO: avoid refetching all of this... pass a config in
     let template = match name {
         Some(name) => config.templates.iter().find(|t| t.name == name),
         None => config.templates.first(),
@@ -189,34 +192,14 @@ pub fn dap_start_impl(
 
     args.insert("cwd", to_value(helix_stdx::env::current_working_dir())?);
 
-    let args = to_value(args).unwrap();
-
-    let callback = |_editor: &mut Editor, _compositor: &mut Compositor, _response: Value| {
-        // if let Err(e) = result {
-        //     editor.set_error(format!("Failed {} target: {}", template.request, e));
-        // }
-    };
-
-    let debugger = match cx.editor.debug_adapters.get_client_mut(id) {
-        Some(child) => child,
-        None => {
-            bail!("Failed to get child debugger.");
-        }
-    };
-
-    match &template.request[..] {
-        "launch" => {
-            let call = debugger.launch(args);
-            dap_callback(cx.jobs, call, callback);
-        }
-        "attach" => {
-            let call = debugger.attach(args);
-            dap_callback(cx.jobs, call, callback);
-        }
+    let request = match template.request.as_str() {
+        "launch" => dap::ConnectionType::Launch,
+        "attach" => dap::ConnectionType::Attach,
         request => bail!("Unsupported request '{}'", request),
     };
-
-    // TODO: either await "initialized" or buffer commands until event is received
+    let args = to_value(args)?;
+    let config = config.clone();
+    cx.editor.start_debug_adapter(socket, config, request, args);
     Ok(())
 }
 
@@ -651,6 +634,10 @@ pub fn dap_variables(cx: &mut Context) {
 }
 
 pub fn dap_terminate(cx: &mut Context) {
+    if cx.editor.debug_adapters.cancel_startup() {
+        cx.editor.set_status("Canceled debugger startup");
+        return;
+    }
     cx.editor.set_status("Terminating debug session...");
     let debugger = debugger!(cx.editor);
 

@@ -1,6 +1,6 @@
 use std::{borrow::Cow, ops::Range};
 
-use helix_view::graphics::Color;
+use helix_view::{document::composite_rgba, graphics::Color};
 
 fn color_function(name: &str) -> bool {
     [
@@ -44,25 +44,6 @@ pub(crate) fn parse_css_color(value: &str, background: Option<Color>) -> Option<
     let color = csscolorparser::parse(&normalized).ok()?.clamp();
     let (r, g, b) = composite_rgba(color.to_array(), background);
     Some(Color::Rgb(r, g, b))
-}
-
-pub(crate) fn composite_rgba(
-    [r, g, b, alpha]: [f32; 4],
-    background: Option<Color>,
-) -> (u8, u8, u8) {
-    let rgb = match background {
-        Some(Color::Rgb(br, bg, bb)) => [
-            r * alpha + br as f32 / 255.0 * (1.0 - alpha),
-            g * alpha + bg as f32 / 255.0 * (1.0 - alpha),
-            b * alpha + bb as f32 / 255.0 * (1.0 - alpha),
-        ],
-        _ => [r, g, b],
-    };
-    (
-        (rgb[0] * 255.0).round() as u8,
-        (rgb[1] * 255.0).round() as u8,
-        (rgb[2] * 255.0).round() as u8,
-    )
 }
 
 fn identifier(c: char) -> bool {

@@ -39,7 +39,8 @@ pub struct SignatureHelp {
 struct PreparedSignature {
     layout: Arc<Text<'static>>,
     document: Option<Markdown>,
-    measured: Cell<Option<(u16, (u16, u16))>>,
+    // Sizing can measure the maximum width and then the chosen narrower width.
+    measured: Cell<[Option<(u16, SignatureLayout)>; 2]>,
     styled: RefCell<Option<StyledSignature>>,
 }
 
@@ -51,18 +52,61 @@ struct StyledSignature {
     text: Arc<Text<'static>>,
 }
 
+#[derive(Clone, Copy)]
+struct SignatureLayout {
+    signature: (u16, u16),
+    document: (u16, u16),
+}
+
+impl SignatureLayout {
+    fn width(&self) -> u16 {
+        self.signature.0.max(self.document.0)
+    }
+
+    fn document_start(&self) -> u16 {
+        self.signature
+            .1
+            .saturating_add(u16::from(self.document.1 != 0))
+    }
+
+    fn height(&self) -> u16 {
+        self.document_start().saturating_add(self.document.1)
+    }
+}
+
+/// Intersect a section of the combined stream with the scrolled viewport.
+fn section_viewport(area: Rect, scroll: u16, start: u16, rows: u16) -> Option<(Rect, u16)> {
+    let skipped = scroll.saturating_sub(start);
+    let area = area.clip_top(start.saturating_sub(scroll));
+    let height = area.height.min(rows.saturating_sub(skipped));
+    (height != 0).then(|| (area.with_height(height), skipped))
+}
+
 impl PreparedSignature {
-    fn dimensions(&self, width: u16) -> (u16, u16) {
-        if let Some((cached_width, size)) = self.measured.get() {
-            if cached_width == width {
-                return size;
-            }
+    fn section_layout(&self, width: u16) -> SignatureLayout {
+        let cached = self.measured.get();
+        if let Some((_, layout)) = cached
+            .into_iter()
+            .flatten()
+            .find(|&(cached, _)| cached == width)
+        {
+            return layout;
         }
-        let size = Paragraph::new(&self.layout)
+        let signature = Paragraph::new(&self.layout)
             .wrap(Wrap { trim: false })
             .required_size(width);
-        self.measured.set(Some((width, size)));
-        size
+        let document = self.document.as_ref().map_or((0, 0), |document| {
+            let text = document.parse(None);
+            Paragraph::new(&text)
+                .wrap(Wrap { trim: false })
+                .required_size(width)
+        });
+        let layout = SignatureLayout {
+            signature,
+            document,
+        };
+        self.measured.set([Some((width, layout)), cached[0]]);
+        layout
     }
 }
 
@@ -121,7 +165,7 @@ impl SignatureHelp {
                 .signature_doc
                 .as_ref()
                 .map(|doc| Markdown::new(doc.clone(), self.config_loader.clone())),
-            measured: Cell::new(None),
+            measured: Cell::new([None; 2]),
             styled: RefCell::new(None),
         });
         (signature, prepared)
@@ -140,9 +184,9 @@ impl SignatureHelp {
                 return cached.text.clone();
             }
         }
-        let active_param = signature.active_param_range.map(|(start, end)| {
-            let highlight = theme.find_highlight_exact("ui.selection").unwrap();
-            OverlayHighlights::single(highlight, start..end)
+        let active_param = signature.active_param_range.and_then(|(start, end)| {
+            let highlight = theme.find_highlight_exact("ui.selection")?;
+            Some(OverlayHighlights::single(highlight, start..end))
         });
         let text = Arc::new(crate::ui::markdown::highlighted_code_block(
             &signature.signature,
@@ -159,6 +203,57 @@ impl SignatureHelp {
             text: text.clone(),
         });
         text
+    }
+
+    fn render_content(&self, area: Rect, surface: &mut Buffer, theme: &Theme, scroll: usize) {
+        let area = area.inner(Margin::all(1)).intersection(surface.area);
+        if area.area() == 0 {
+            return;
+        }
+        let scroll = u16::try_from(scroll).unwrap_or(u16::MAX);
+        let (_, prepared) = self.current_signature();
+        let layout = prepared.section_layout(area.width);
+
+        if let Some((signature_area, skipped)) =
+            section_viewport(area, scroll, 0, layout.signature.1)
+        {
+            if self.signatures.len() > 1 && skipped == 0 {
+                let index = Text::from(self.signature_index());
+                Paragraph::new(&index)
+                    .alignment(Alignment::Right)
+                    .render(signature_area.with_height(1).clip_right(1), surface);
+            }
+            let signature = self.rendered_signature(theme);
+            Paragraph::new(&signature)
+                .wrap(Wrap { trim: false })
+                .scroll((skipped, 0))
+                .render(signature_area, surface);
+        }
+
+        let Some(document) = prepared
+            .document
+            .as_ref()
+            .filter(|_| layout.document.1 != 0)
+        else {
+            return;
+        };
+        if let Some((separator, _)) = section_viewport(area, scroll, layout.signature.1, 1) {
+            let horizontal = BorderType::line_symbols(BorderType::Plain).horizontal;
+            for x in separator.left()..separator.right() {
+                surface[(x, separator.top())]
+                    .set_symbol(horizontal)
+                    .set_style(Style::default());
+            }
+        }
+        if let Some((doc_area, skipped)) =
+            section_viewport(area, scroll, layout.document_start(), layout.document.1)
+        {
+            let text = document.parse(Some(theme));
+            Paragraph::new(&text)
+                .wrap(Wrap { trim: false })
+                .scroll((skipped, 0))
+                .render(doc_area, surface);
+        }
     }
 }
 
@@ -189,74 +284,41 @@ impl Component for SignatureHelp {
     }
 
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
-        let margin = Margin::all(1);
-        let area = area.inner(margin);
-
-        let (_, prepared) = self.current_signature();
-        let sig_text = self.rendered_signature(&cx.editor.theme);
-
-        if self.signatures.len() > 1 {
-            let signature_index = self.signature_index();
-            let text = Text::from(signature_index);
-            let paragraph = Paragraph::new(&text).alignment(Alignment::Right);
-            paragraph.render(area.with_height(1).clip_right(1), surface);
-        }
-
-        let sig_text_para = Paragraph::new(&sig_text)
-            .wrap(Wrap { trim: false })
-            .scroll((cx.scroll.unwrap_or_default() as u16, 0));
-        let (_, sig_text_height) = prepared.dimensions(area.width);
-        let sig_text_area = area.with_height(sig_text_height.min(area.height));
-        let sig_text_area = sig_text_area.intersection(surface.area);
-        sig_text_para.render(sig_text_area, surface);
-
-        let Some(document) = &prepared.document else {
-            return;
-        };
-
-        let sep_style = Style::default();
-        let borders = BorderType::line_symbols(BorderType::Plain);
-        for x in sig_text_area.left()..sig_text_area.right() {
-            if let Some(cell) = surface.get_mut(x, sig_text_area.bottom()) {
-                cell.set_symbol(borders.horizontal).set_style(sep_style);
-            }
-        }
-
-        let sig_doc = document.parse(Some(&cx.editor.theme));
-        let sig_doc_area = area
-            .clip_top(sig_text_area.height + 2)
-            .clip_bottom(u16::from(cx.editor.popup_border()));
-        let sig_doc_para = Paragraph::new(&sig_doc)
-            .wrap(Wrap { trim: false })
-            .scroll((cx.scroll.unwrap_or_default() as u16, 0));
-        sig_doc_para.render(sig_doc_area, surface);
+        self.render_content(
+            area,
+            surface,
+            &cx.editor.theme,
+            cx.scroll.unwrap_or_default(),
+        );
     }
 
     fn required_size(&mut self, viewport: (u16, u16)) -> Option<(u16, u16)> {
         const PADDING: u16 = 2;
-        const SEPARATOR_HEIGHT: u16 = 1;
-
         let (_, prepared) = self.current_signature();
-        let max_text_width = viewport.0.saturating_sub(PADDING).clamp(10, 120);
-        let (sig_width, sig_height) = prepared.dimensions(max_text_width);
-        let (width, height) = match &prepared.document {
-            Some(document) => {
-                let (doc_width, doc_height) = document.dimensions(max_text_width);
-                (
-                    sig_width.max(doc_width),
-                    sig_height + SEPARATOR_HEIGHT + doc_height,
-                )
-            }
-            None => (sig_width, sig_height),
-        };
-
+        let max_text_width = viewport.0.saturating_sub(PADDING).min(120);
+        if max_text_width == 0 {
+            return Some((viewport.0, PADDING));
+        }
+        let layout = prepared.section_layout(max_text_width);
         let sig_index_width = if self.signatures.len() > 1 {
             self.signature_index().len() + 1
         } else {
             0
         };
 
-        Some((width + PADDING + sig_index_width as u16, height + PADDING))
+        let width = layout
+            .width()
+            .saturating_add(sig_index_width as u16)
+            .clamp(1, max_text_width);
+        let height = if width == max_text_width {
+            layout.height()
+        } else {
+            prepared.section_layout(width).height()
+        };
+        Some((
+            width.saturating_add(PADDING),
+            height.saturating_add(PADDING),
+        ))
     }
 }
 
@@ -290,6 +352,94 @@ mod prepared_signature_tests {
             "\"ui.selection\" = {{ bg = \"#123456\" }}\n\"markup.raw.inline\" = {{ fg = \"{color}\" }}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn one_line_documentation_fits_with_or_without_a_popup_border() {
+        use tui::widgets::Block;
+
+        let theme = theme("#ff0000");
+        let mut help = help();
+        help.signatures.truncate(1);
+        help.signatures[0].signature = "f()".into();
+        help.signatures[0].active_param_range = None;
+        help.signatures[0].signature_doc = Some("Documentation".into());
+        let (width, height) = help.required_size((60, 30)).unwrap();
+        assert_eq!(height, 5);
+        for border in [0, 1] {
+            let outer = Rect::new(0, 0, width + 2 * border, height + 2 * border);
+            let mut surface = Buffer::empty(outer);
+            if border == 1 {
+                Block::bordered().render(outer, &mut surface);
+            }
+            help.render_content(outer.inner(Margin::all(border)), &mut surface, &theme, 0);
+            let x = border + 1;
+            assert_eq!(surface[(x, border + 1)].symbol.as_str(), "f");
+            assert_eq!(surface[(x, border + 2)].symbol.as_str(), "─");
+            assert_eq!(surface[(x, border + 3)].symbol.as_str(), "D");
+            if border == 1 {
+                assert_eq!(surface[(x, outer.bottom() - 1)].symbol.as_str(), "─");
+            }
+        }
+    }
+
+    #[test]
+    fn signature_separator_and_documentation_scroll_as_one_stream() {
+        let theme = theme("#ff0000");
+        let mut help = help();
+        help.signatures.truncate(1);
+        help.signatures[0].signature = "first\nsecond".into();
+        help.signatures[0].signature_doc = Some("Documentation".into());
+        help.signatures[0].active_param_range = None;
+        assert_eq!(help.required_size((60, 30)).unwrap().1, 6);
+
+        let area = Rect::new(0, 0, 18, 4);
+        for (scroll, expected) in [
+            (0, ["f", "s"]),
+            (1, ["s", "─"]),
+            (2, ["─", "D"]),
+            (3, ["D", " "]),
+        ] {
+            let mut surface = Buffer::empty(area);
+            help.render_content(area, &mut surface, &theme, scroll);
+            assert_eq!(surface[(1, 1)].symbol.as_str(), expected[0]);
+            assert_eq!(surface[(1, 2)].symbol.as_str(), expected[1]);
+        }
+    }
+
+    #[test]
+    fn grammarless_signature_styles_the_active_parameter() {
+        use helix_view::graphics::Color;
+
+        let help = help();
+        let signature = help.rendered_signature(&theme("#ff0000"));
+        let spans = &signature.lines[0].0;
+        let active = spans.iter().find(|span| span.content == "界").unwrap();
+        assert_eq!(active.style.bg, Some(Color::Rgb(0x12, 0x34, 0x56)));
+        assert!(spans
+            .iter()
+            .filter(|span| span.content != "界")
+            .all(|span| span.style.bg.is_none()));
+    }
+
+    #[test]
+    fn code_block_overlay_never_slices_inside_utf8() {
+        let theme = theme("#ff0000");
+        let loader = syntax::Loader::default();
+        let highlight = theme.find_highlight_exact("ui.selection").unwrap();
+        let rendered = crate::ui::markdown::highlighted_code_block(
+            "界x",
+            "unknown",
+            Some(&theme),
+            &loader,
+            Some(OverlayHighlights::single(highlight, 1..4)),
+        );
+        assert_eq!(String::from(&rendered), "界x");
+        let spans = &rendered.lines[0].0;
+        assert_eq!(spans[0].content, "界");
+        assert!(spans[0].style.bg.is_none());
+        assert_eq!(spans[1].content, "x");
+        assert_eq!(spans[1].style.bg, theme.get("ui.selection").bg);
     }
 
     #[test]
@@ -359,8 +509,15 @@ mod prepared_signature_tests {
                 .wrap(Wrap { trim: false })
                 .required_size(width);
             let prepared = help.current_signature().1;
-            assert_eq!(prepared.dimensions(width), expected);
-            assert_eq!(prepared.measured.get(), Some((width, expected)));
+            assert_eq!(prepared.section_layout(width).signature, expected);
+            assert!(prepared
+                .measured
+                .get()
+                .into_iter()
+                .flatten()
+                .any(|(cached_width, layout)| {
+                    cached_width == width && layout.signature == expected
+                }));
         }
         let size = help.required_size((80, 24));
         assert_eq!(size, help.required_size((80, 24)));

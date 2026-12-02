@@ -927,7 +927,7 @@ fn start_client(
         }
     }
 
-    let (client, incoming, initialize_notify) = Client::start(
+    let (client, incoming) = Client::start(
         &ls_config.command,
         &ls_config.args,
         ls_config.config.clone(),
@@ -956,13 +956,12 @@ fn start_client(
 
         if let Err(e) = value {
             log::error!("failed to initialize language server: {}", e);
+            _client.force_shutdown();
             return;
         }
 
         // next up, notify<initialized>
         _client.notify::<lsp::notification::Initialized>(lsp::InitializedParams {});
-
-        initialize_notify.send_replace(true);
     });
 
     Ok(NewClient(client, incoming))

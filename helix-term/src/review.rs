@@ -453,16 +453,20 @@ fn list(args: &Arguments) -> Result<Value> {
             CommentSide::Current => Some(&text),
             CommentSide::Base => base.map(|b| &b.text),
         };
-        let located = locations.remove(&thread.id);
-        let location = located.as_ref().zip(selected_text).map(|(range, text)| {
+        let outcome = locations.get(&thread.id);
+        let located = outcome.and_then(anchor::LocateOutcome::range);
+        let location = located.zip(selected_text).map(|(range, text)| {
             let start_line = text.char_to_line(range.start);
             let end_pos = range.end.saturating_sub(usize::from(!range.is_empty()));
             let end_line = text.char_to_line(end_pos);
             json!({ "range": range, "start_line": start_line + 1, "end_line": end_line + 1, "start_column": range.start - text.line_to_char(start_line) + 1 })
         });
-        let status = match (thread.resolved, &located, base) {
+        let status = match (thread.resolved, located, base) {
             (true, _, _) => "resolved",
             (_, _, None) if thread.anchor.side == CommentSide::Base => "base_unavailable",
+            (_, None, _) if outcome == Some(&anchor::LocateOutcome::SearchExhausted) => {
+                "search_exhausted"
+            }
             (_, None, _) => "outdated",
             (_, Some(range), Some(base)) => match base
                 .hunks
@@ -477,7 +481,7 @@ fn list(args: &Arguments) -> Result<Value> {
         threads.push(json!({
             "thread": thread,
             "status": status,
-            "relocated": located.as_ref().is_some_and(|range| *range != thread.original_anchor.range),
+            "relocated": located.is_some_and(|range| *range != thread.original_anchor.range),
             "location": location,
         }));
     }

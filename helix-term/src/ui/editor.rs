@@ -1967,7 +1967,7 @@ mod color_value_tests {
                     && g.visual_pos.col < left + usize::from(area.width)
             });
             let first = visible.next().unwrap();
-            let last = visible.last().unwrap_or(first);
+            let last = visible.next_back().unwrap_or(first);
             let expected = text.char_to_byte(first.char_idx) as u32
                 ..text.char_to_byte(last.char_idx + last.doc_chars()) as u32;
             let actual = EditorView::highlight_ranges(

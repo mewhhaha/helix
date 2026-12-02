@@ -217,6 +217,53 @@ async fn load_previews<T: 'static + Send + Sync, D: 'static + Send + Sync>(
     }
 }
 
+pub(super) fn directory_preview(
+    path: &Path,
+    config: &Config,
+    canceled: impl Fn() -> bool,
+    max_rows: usize,
+) -> std::io::Result<Vec<(String, bool)>> {
+    use std::collections::BinaryHeap;
+
+    let parent = path.parent().map(|_| ("../".to_owned(), true));
+    let limit = max_rows.saturating_sub(usize::from(parent.is_some()));
+    let mut best = BinaryHeap::new();
+    let mut truncated = false;
+    super::super::visit_directory_entries(path, config, canceled, |entry, is_dir| {
+        // The largest key is the last in explorer order (directories, then paths).
+        let key = (!is_dir, entry);
+        if best.len() < limit {
+            best.push(key);
+        } else {
+            truncated = true;
+            if let Some(mut worst) = best.peek_mut() {
+                if key < *worst {
+                    *worst = key;
+                }
+            }
+        }
+    })?;
+    if truncated {
+        best.pop(); // Leave space for the truncation marker.
+    }
+    let names = best.into_sorted_vec().into_iter().map(|(file, entry)| {
+        let mut name = entry
+            .strip_prefix(path)
+            .unwrap_or(&entry)
+            .to_string_lossy()
+            .into_owned();
+        if !file {
+            name.push('/');
+        }
+        (name, !file)
+    });
+    let marker = truncated.then(|| (super::TRUNCATED_DIRECTORY_PREVIEW.to_owned(), false));
+    Ok(bounded_directory_preview(
+        parent.into_iter().chain(names).chain(marker),
+        MAX_DIRECTORY_PREVIEW_BYTES,
+    ))
+}
+
 fn load_preview(request: &PreviewRequest) -> Option<LoadedPreview> {
     if !request.is_current() {
         return None;
@@ -225,30 +272,13 @@ fn load_preview(request: &PreviewRequest) -> Option<LoadedPreview> {
         let path = &request.path;
         let metadata = std::fs::metadata(path)?;
         if metadata.is_dir() {
-            let files = super::super::directory_content_with_config_and_cancel(
+            return directory_preview(
                 path,
                 &request.config.load(),
                 || !request.is_current(),
-            )?;
-            let names = files.into_iter().filter_map(|(file_path, is_dir)| {
-                let name = file_path
-                    .strip_prefix(path)
-                    .map(|path| Some(path.as_os_str()))
-                    .unwrap_or_else(|_| file_path.file_name())?
-                    .to_string_lossy();
-                Some((
-                    if is_dir {
-                        format!("{name}/")
-                    } else {
-                        name.into_owned()
-                    },
-                    is_dir,
-                ))
-            });
-            return Ok(LoadedPreview::Directory(bounded_directory_preview(
-                names,
-                MAX_DIRECTORY_PREVIEW_BYTES,
-            )));
+                super::MAX_DIRECTORY_PREVIEW_ROWS,
+            )
+            .map(LoadedPreview::Directory);
         }
         if !metadata.is_file() {
             return Ok(LoadedPreview::NotFound);

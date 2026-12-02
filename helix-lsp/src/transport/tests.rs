@@ -32,10 +32,9 @@ struct MockServer {
     transport: Arc<Transport>,
     sender: OutboundSender,
     reader: BufReader<tokio::io::DuplexStream>,
-    initialize: watch::Sender<bool>,
     writer: tokio::task::JoinHandle<()>,
     receiver: tokio::task::JoinHandle<()>,
-    _messages: UnboundedReceiver<(LanguageServerId, jsonrpc::Call)>,
+    messages: UnboundedReceiver<(LanguageServerId, jsonrpc::Call)>,
 }
 
 impl MockServer {
@@ -44,10 +43,7 @@ impl MockServer {
         let (client, server) = tokio::io::duplex(capacity);
         let (reader, writer) = tokio::io::split(client);
         let (client_tx, messages) = unbounded_channel();
-        let initialize = watch::channel(false).0;
-        if initialized {
-            initialize.send_replace(true);
-        }
+        let initialize = watch::channel(initialized).0;
         let receiver = tokio::spawn(Transport::recv(
             transport.clone(),
             BufReader::new(reader),
@@ -59,16 +55,15 @@ impl MockServer {
             client_tx,
             rx,
             inject_rx,
-            initialize.subscribe(),
+            initialize,
         ));
         Self {
             transport,
             sender,
             reader: BufReader::new(server),
-            initialize,
             writer,
             receiver,
-            _messages: messages,
+            messages,
         }
     }
 
@@ -419,7 +414,13 @@ async fn cancellation_releases_requests_waiting_for_initialization() {
     marker(&server.sender, 98);
     assert_marker(server.next().await, 98);
     drop(request);
-    server.initialize.send_replace(true);
+    server
+        .sender
+        .send(notification("initialized", serde_json::json!({})))
+        .unwrap();
+    assert!(
+        matches!(server.next().await, ServerMessage::Call(jsonrpc::Call::Notification(n)) if n.method == "initialized")
+    );
     marker(&server.sender, 99);
     assert_marker(server.next().await, 99);
     assert!(server.transport.pending_requests.lock().is_empty());
@@ -628,6 +629,51 @@ async fn fire_and_forget_shutdown_is_not_pruned_as_a_canceled_request() {
 }
 
 #[tokio::test]
+async fn initialized_frame_precedes_deferred_request_on_the_wire() {
+    // One byte of pipe capacity forces the initialized frame to wait for the reader.
+    let mut server = MockServer::new(1, false);
+    server
+        .sender
+        .send(Payload::Request {
+            pending: None,
+            value: Arc::new(Mutex::new(Some(jsonrpc::MethodCall {
+                jsonrpc: Some(jsonrpc::Version::V2),
+                id: jsonrpc::Id::Num(0),
+                method: "initialize".into(),
+                params: jsonrpc::Params::None,
+            }))),
+        })
+        .unwrap();
+    let queued = symbol_request(&server.sender, 1, Duration::from_secs(3));
+    server
+        .sender
+        .send(notification("initialized", serde_json::json!({})))
+        .unwrap();
+    assert!(
+        matches!(server.next().await, ServerMessage::Call(jsonrpc::Call::MethodCall(call)) if call.method == "initialize")
+    );
+    tokio::time::timeout(Duration::from_secs(1), server.reader.fill_buf())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        server.messages.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(
+        matches!(server.next().await, ServerMessage::Call(jsonrpc::Call::Notification(n)) if n.method == "initialized")
+    );
+    assert!(
+        matches!(server.next().await, ServerMessage::Call(jsonrpc::Call::MethodCall(call)) if call.id == jsonrpc::Id::Num(1))
+    );
+    assert!(
+        matches!(server.messages.try_recv(), Ok((_, jsonrpc::Call::Notification(n))) if n.method == "initialized")
+    );
+    drop(queued);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn replies_are_sent_while_client_requests_wait_for_initialization() {
     let (stdin, stdout) = tokio::io::duplex(4096);
     let (client_tx, _client_rx) = unbounded_channel();
@@ -650,7 +696,7 @@ async fn replies_are_sent_while_client_requests_wait_for_initialization() {
         client_tx,
         server_rx,
         inject_rx,
-        initialize_notify.subscribe(),
+        initialize_notify.clone(),
     ));
 
     for (id, method) in [(0, "initialize"), (1, "textDocument/hover")] {
@@ -697,7 +743,17 @@ async fn replies_are_sent_while_client_requests_wait_for_initialization() {
     .unwrap();
     assert_eq!(second, ServerMessage::Output(response));
 
-    initialize_notify.send_replace(true);
+    assert!(!*initialize_notify.borrow());
+    server_tx
+        .send(notification("initialized", serde_json::json!({})))
+        .unwrap();
+    let initialized =
+        Transport::recv_server_message(&mut reader, &mut buffer, &mut content, "test-server")
+            .await
+            .unwrap();
+    assert!(
+        matches!(initialized, ServerMessage::Call(jsonrpc::Call::Notification(n)) if n.method == "initialized")
+    );
     let third = tokio::time::timeout(
         Duration::from_secs(1),
         Transport::recv_server_message(&mut reader, &mut buffer, &mut content, "test-server"),

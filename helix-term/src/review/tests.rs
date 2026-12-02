@@ -563,3 +563,64 @@ fn directory_commands_count_threads_and_clean_only_eligible_files() -> Result<()
     assert_eq!(run(repo, "status", &[])?["totals"]["file_count"], 1);
     Ok(())
 }
+
+#[test]
+fn list_distinguishes_frequent_quotes_ambiguity_and_exhaustion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path();
+    let source = repo.join("source");
+    git(repo, &["init", "-b", "main"]);
+    let line = "unique prefix Q unique suffix\n";
+    std::fs::write(&source, line)?;
+    git(repo, &["add", "source"]);
+    git(repo, &["commit", "-m", "base"]);
+    run(&source, "start", &[])?;
+    run(
+        &source,
+        "add",
+        &[
+            "--line",
+            "1",
+            "--start-column",
+            "15",
+            "--end-column",
+            "16",
+            "--body",
+            "note",
+        ],
+    )?;
+    let noise = "Q\n".repeat(5000);
+    std::fs::write(&source, format!("{noise}{line}"))?;
+    let listed = run(&source, "list", &[])?;
+    assert_eq!(listed["threads"][0]["status"], "open");
+    assert_eq!(listed["threads"][0]["location"]["start_line"], 5001);
+    std::fs::write(&source, format!("{noise}{line}{line}"))?;
+    assert_eq!(
+        run(&source, "list", &[])?["threads"][0]["status"],
+        "outdated"
+    );
+
+    // Many candidates pass the prefix check but fail the full selection hash.
+    let long = repo.join("long");
+    let original = format!("{}z", "a".repeat(8192));
+    std::fs::write(&long, &original)?;
+    run(&long, "start", &[])?;
+    run(
+        &long,
+        "add",
+        &[
+            "--line",
+            "1",
+            "--start-column",
+            "41",
+            "--body",
+            "long range",
+        ],
+    )?;
+    std::fs::write(&long, format!("{}{original}", "a".repeat(8192)))?;
+    assert_eq!(
+        run(&long, "list", &[])?["threads"][0]["status"],
+        "search_exhausted"
+    );
+    Ok(())
+}

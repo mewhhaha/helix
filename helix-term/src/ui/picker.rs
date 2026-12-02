@@ -66,6 +66,7 @@ pub const MAX_FILE_SIZE_FOR_PREVIEW: u64 = 10 * 1024 * 1024;
 
 const MAX_CACHED_PREVIEWS: usize = 32;
 const MAX_CACHED_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DIRECTORY_PREVIEW_ROWS: usize = 256;
 const MAX_DIRECTORY_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const PREVIEW_RETRY_DELAY: Duration = Duration::from_millis(250);
 const TRUNCATED_DIRECTORY_PREVIEW: &str = "… <directory preview truncated>";
@@ -1171,8 +1172,18 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 }
                 _ => {
                     if let Some(dir_content) = preview.dir_content() {
-                        for (i, (path, is_dir)) in
-                            dir_content.iter().take(inner.height as usize).enumerate()
+                        let rows = usize::from(inner.height);
+                        let show_marker = rows > 1
+                            && dir_content.len() > rows
+                            && dir_content
+                                .last()
+                                .is_some_and(|(path, _)| path == TRUNCATED_DIRECTORY_PREVIEW);
+                        let visible = rows.saturating_sub(usize::from(show_marker));
+                        for (i, (path, is_dir)) in dir_content
+                            .iter()
+                            .take(visible)
+                            .chain(dir_content.last().filter(|_| show_marker))
+                            .enumerate()
                         {
                             let style = if *is_dir { directory } else { text };
                             surface.set_stringn(
@@ -1487,6 +1498,52 @@ mod preview_cache_tests {
     use tokio::sync::mpsc::{channel, Receiver};
 
     use super::*;
+
+    #[test]
+    fn bounded_directory_listing_matches_the_explorer_prefix_and_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        for i in (0..80).rev() {
+            if i % 4 == 0 {
+                std::fs::create_dir(path.join(format!("dir-{i}"))).unwrap();
+            } else {
+                std::fs::write(path.join(format!("file-{i}")), "").unwrap();
+            }
+        }
+        let config = helix_view::editor::Config::default();
+        let full = super::super::directory_content_with_config_and_cancel(path, &config, || false)
+            .unwrap();
+        let preview = handlers::directory_preview(path, &config, || false, 24).unwrap();
+        let prefix: Vec<_> = full
+            .iter()
+            .take(23)
+            .map(|(entry, directory)| {
+                let name = entry.strip_prefix(path).unwrap().to_string_lossy();
+                (
+                    if *directory {
+                        format!("{name}/")
+                    } else {
+                        name.into_owned()
+                    },
+                    *directory,
+                )
+            })
+            .collect();
+        assert_eq!(preview.len(), 24);
+        assert_eq!(&preview[..23], prefix);
+        assert_eq!(preview[23].0, TRUNCATED_DIRECTORY_PREVIEW);
+        let visits = std::cell::Cell::new(0);
+        assert!(handlers::directory_preview(
+            path,
+            &config,
+            || {
+                visits.set(visits.get() + 1);
+                visits.get() > 5
+            },
+            24
+        )
+        .is_err());
+    }
 
     fn path(index: usize) -> Arc<Path> {
         std::path::PathBuf::from(format!("/preview/{index}")).into()

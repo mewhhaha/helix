@@ -68,26 +68,28 @@ impl CommentAnchor {
                 .is_none_or(|hash| *hash == content_hash(text.slice(range.clone())))
     }
 
-    fn context_matches(&self, text: RopeSlice, range: &Range<usize>) -> bool {
-        let prefix = self.prefix.chars().count();
-        let suffix = self.suffix.chars().count();
-        let before = if prefix == 0 {
-            range.start == 0
+    fn context_matches(&self, before: &str, after: &str) -> bool {
+        // Empty context at capture denotes the corresponding file boundary.
+        let prefix = if self.prefix.is_empty() {
+            before.is_empty()
         } else {
-            range.start >= prefix && text.slice(range.start - prefix..range.start) == self.prefix
+            before.ends_with(&self.prefix)
         };
-        let after = if suffix == 0 {
-            range.end == text.len_chars()
+        let suffix = if self.suffix.is_empty() {
+            after.is_empty()
         } else {
-            suffix <= text.len_chars() - range.end
-                && text.slice(range.end..range.end + suffix) == self.suffix
+            after.starts_with(&self.suffix)
         };
-        before || after
+        prefix || suffix
     }
 
     #[cfg(test)]
     pub fn locate(&self, text: RopeSlice) -> Option<Range<usize>> {
-        relocate(text, &[(0, self)]).ok()?.remove(&0)
+        relocate(text, &[(0, self)])
+            .ok()?
+            .remove(&0)?
+            .range()
+            .cloned()
     }
 }
 
@@ -117,7 +119,18 @@ fn relocate(text: RopeSlice, anchors: &[(u64, &CommentAnchor)]) -> anyhow::Resul
         })
         .collect();
     let mut remaining = states.len();
-    for hit in searcher.find_overlapping_iter(&haystack) {
+    // Bound context probes independently from hashing. Rejected context on a
+    // common short quote must not consume the expensive candidate budget.
+    const MAX_HITS: usize = 1 << 20;
+    for (n, hit) in searcher.find_overlapping_iter(&haystack).enumerate() {
+        if n == MAX_HITS {
+            for ((id, _), state) in anchors.iter().zip(states.iter_mut()) {
+                if state.take().is_some() {
+                    locations.insert(*id, LocateOutcome::SearchExhausted);
+                }
+            }
+            break;
+        }
         let i = hit.pattern().as_usize();
         let Some(state) = &mut states[i] else {
             continue;
@@ -125,36 +138,39 @@ fn relocate(text: RopeSlice, anchors: &[(u64, &CommentAnchor)]) -> anyhow::Resul
         if !haystack.is_char_boundary(hit.start()) {
             continue;
         }
-        let anchor = anchors[i].1;
+        let (id, anchor) = anchors[i];
         let start = text.byte_to_char(hit.start());
-        if state.candidates != 0 {
-            state.candidates -= 1;
-            let Some(end) = start
-                .checked_add(anchor.range.len())
-                .filter(|end| *end <= text.len_chars())
-            else {
-                continue;
-            };
-            let range = start..end;
-            if !anchor.context_matches(text, &range) {
-                continue;
-            }
-            let cost = if anchor.selection_hash.is_some() {
-                text.slice(range.clone()).len_bytes()
-            } else {
-                0
-            };
-            if let Some(budget) = state.hash_budget.checked_sub(cost) {
-                state.hash_budget = budget;
-                if !anchor.selection_matches(text, &range) {
-                    continue;
-                }
-                if state.found.is_none() {
-                    state.found = Some(range);
-                    continue;
-                }
-            }
+        let Some(end) = start
+            .checked_add(anchor.range.len())
+            .filter(|end| *end <= text.len_chars())
+        else {
+            continue;
+        };
+        let range = start..end;
+        let end_byte = text.char_to_byte(end);
+        if !anchor.context_matches(&haystack[..hit.start()], &haystack[end_byte..]) {
+            continue;
         }
+        let cost = if anchor.selection_hash.is_some() {
+            end_byte - hit.start()
+        } else {
+            0
+        };
+        let outcome = if state.candidates == 0 || state.hash_budget < cost {
+            LocateOutcome::SearchExhausted
+        } else {
+            state.candidates -= 1;
+            state.hash_budget -= cost;
+            if !anchor.selection_matches(text, &range) {
+                continue;
+            }
+            if state.found.is_none() {
+                state.found = Some(range);
+                continue;
+            }
+            LocateOutcome::Ambiguous
+        };
+        locations.insert(id, outcome);
         states[i] = None;
         remaining -= 1;
         if remaining == 0 {
@@ -162,14 +178,36 @@ fn relocate(text: RopeSlice, anchors: &[(u64, &CommentAnchor)]) -> anyhow::Resul
         }
     }
     for ((id, _), state) in anchors.iter().zip(states) {
-        if let Some(range) = state.and_then(|s| s.found) {
-            locations.insert(*id, range);
+        if let Some(state) = state {
+            locations.insert(
+                *id,
+                state
+                    .found
+                    .map_or(LocateOutcome::NotFound, LocateOutcome::Found),
+            );
         }
     }
     Ok(locations)
 }
 
-pub type Locations = std::collections::HashMap<u64, Range<usize>>;
+#[derive(Debug, PartialEq, Eq)]
+pub enum LocateOutcome {
+    Found(Range<usize>),
+    NotFound,
+    Ambiguous,
+    SearchExhausted,
+}
+
+impl LocateOutcome {
+    pub fn range(&self) -> Option<&Range<usize>> {
+        match self {
+            Self::Found(range) => Some(range),
+            _ => None,
+        }
+    }
+}
+
+pub type Locations = std::collections::HashMap<u64, LocateOutcome>;
 
 pub fn locate_threads<'a>(
     text: RopeSlice,
@@ -186,11 +224,14 @@ pub fn locate_threads<'a>(
             CommentSide::Base => thread.snapshot.base_content_hash.as_deref(),
         };
         if original_hash == Some(hash) && original.selection_matches(text, &original.range) {
-            locations.insert(thread.id, original.range.clone());
+            locations.insert(thread.id, LocateOutcome::Found(original.range.clone()));
         } else if thread.anchor_content_hash.as_deref() == Some(hash) {
-            if original.selection_matches(text, &thread.anchor.range) {
-                locations.insert(thread.id, thread.anchor.range.clone());
-            }
+            let outcome = if original.selection_matches(text, &thread.anchor.range) {
+                LocateOutcome::Found(thread.anchor.range.clone())
+            } else {
+                LocateOutcome::NotFound
+            };
+            locations.insert(thread.id, outcome);
         } else {
             unresolved.push((thread.id, original));
         }

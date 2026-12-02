@@ -16,6 +16,7 @@ use helix_core::{
     syntax::{self, HighlightEvent, OverlayHighlights},
     RopeSlice, Syntax,
 };
+use helix_stdx::rope::RopeSliceExt;
 use helix_view::{
     graphics::{Color, Margin, Rect, Style},
     theme::Modifier,
@@ -196,27 +197,37 @@ pub fn highlighted_code_block<'a>(
     };
 
     let ropeslice = RopeSlice::from(text);
-    let Some(syntax) = loader
+    let syntax = loader
         .language_for_match(RopeSlice::from(language))
-        .and_then(|lang| Syntax::new(ropeslice, lang, loader).ok())
-    else {
+        .and_then(|lang| Syntax::new(ropeslice, lang, loader).ok());
+    if syntax.is_none() && additional_highlight_spans.is_none() {
         return styled_multiline_text(text, code_style);
-    };
+    }
 
-    let mut syntax_highlighter = syntax.highlighter(ropeslice, loader, ..);
+    let base_style = if syntax.is_some() {
+        text_style
+    } else {
+        code_style
+    };
+    let mut syntax_highlighter = syntax
+        .as_ref()
+        .map(|syntax| syntax.highlighter(ropeslice, loader, ..));
     let mut syntax_highlight_stack = Vec::new();
     let mut overlay_highlight_stack = Vec::new();
     let mut overlay_highlighter = syntax::OverlayHighlighter::new(additional_highlight_spans);
     let mut pos = 0;
 
-    while pos < ropeslice.len_bytes() as u32 {
-        if pos == syntax_highlighter.next_event_offset() {
-            let (event, new_highlights) = syntax_highlighter.advance();
+    while pos < text.len() {
+        if let Some(highlighter) = syntax_highlighter
+            .as_mut()
+            .filter(|highlighter| pos == highlighter.next_event_offset() as usize)
+        {
+            let (event, new_highlights) = highlighter.advance();
             if event == HighlightEvent::Refresh {
                 syntax_highlight_stack.clear();
             }
             syntax_highlight_stack.extend(new_highlights);
-        } else if pos == overlay_highlighter.next_event_offset() as u32 {
+        } else if pos == overlay_highlighter.next_event_offset() {
             let (event, new_highlights) = overlay_highlighter.advance();
             if event == HighlightEvent::Refresh {
                 overlay_highlight_stack.clear();
@@ -226,11 +237,12 @@ pub fn highlighted_code_block<'a>(
 
         let start = pos;
         pos = syntax_highlighter
-            .next_event_offset()
-            .min(overlay_highlighter.next_event_offset() as u32);
-        if pos == u32::MAX {
-            pos = ropeslice.len_bytes() as u32;
-        }
+            .as_ref()
+            .map_or(usize::MAX, |highlighter| {
+                highlighter.next_event_offset() as usize
+            })
+            .min(overlay_highlighter.next_event_offset())
+            .min(text.len());
         if pos == start {
             continue;
         }
@@ -245,11 +257,12 @@ pub fn highlighted_code_block<'a>(
         let style = syntax_highlight_stack
             .iter()
             .chain(overlay_highlight_stack.iter())
-            .fold(text_style, |acc, highlight| {
+            .fold(base_style, |acc, highlight| {
                 acc.patch(theme.highlight(*highlight))
             });
 
-        let mut slice = &text[start as usize..pos as usize];
+        let mut slice =
+            &text[ropeslice.ceil_char_boundary(start)..ropeslice.ceil_char_boundary(pos)];
         // TODO: do we need to handle all unicode line endings
         // here, or is just '\n' okay?
         while let Some(end) = slice.find('\n') {

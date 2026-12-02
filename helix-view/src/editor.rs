@@ -2,7 +2,8 @@ use crate::{
     annotations::diagnostics::{DiagnosticFilter, InlineDiagnosticsConfig},
     clipboard::ClipboardProvider,
     document::{
-        DocumentOpenError, DocumentSavedEventFuture, DocumentSavedEventResult, Mode, SavePoint,
+        DocumentColorSwatches, DocumentOpenError, DocumentSavedEventFuture,
+        DocumentSavedEventResult, Mode, SavePoint,
     },
     events::{DocumentDidClose, DocumentDidOpen, DocumentFocusLost},
     graphics::{CursorKind, Rect},
@@ -1824,6 +1825,13 @@ impl Editor {
             }
         }
 
+        let background = DocumentColorSwatches::theme_background(&self.theme);
+        for doc in self.documents_mut() {
+            if let Some(swatches) = &mut doc.color_swatches {
+                swatches.recomposite(background);
+            }
+        }
+
         self._refresh();
         self.config_events.0.send(ConfigEvent::ThemeChanged)?;
 
@@ -2248,6 +2256,7 @@ impl Editor {
                     // borrow, invalidating direct access to `doc.id`.
                     let id = doc.id;
                     self.documents.remove(&id);
+                    self.handlers.word_index.remove(id);
 
                     // Remove the scratch buffer from any jumplists
                     for (view, _) in self.tree.views_mut() {
@@ -2323,6 +2332,7 @@ impl Editor {
         // Safety: adding 1 from 1 is fine, practically impossible to reach usize max
         self.next_document_id = DocumentId(id.0.checked_add(1).expect("Document IDs exhausted"));
         doc.id = id;
+        self.handlers.word_index.track(&mut doc);
         self.documents.insert(id, doc);
 
         let (save_sender, save_receiver) = tokio::sync::mpsc::unbounded_channel();

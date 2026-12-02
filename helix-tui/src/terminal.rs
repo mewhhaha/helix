@@ -74,12 +74,19 @@ where
     current: usize,
     /// Kind of cursor (hidden or others)
     cursor_kind: CursorKind,
+    presented_cursor: Option<PresentedCursor>,
     /// Viewport
     viewport: Viewport,
     /// Set to request a full clear. The erase is deferred to the next `flush` so it is emitted
     /// inside the same synchronized-output frame as the repaint to avoid painting blank frames
     force_clear: bool,
     cursor_image_present: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresentedCursor {
+    position: Option<(u16, u16)>,
+    kind: CursorKind,
 }
 
 /// Default terminal size: 80 columns, 24 lines
@@ -119,6 +126,7 @@ where
             ],
             current: 0,
             cursor_kind: CursorKind::Block,
+            presented_cursor: None,
             viewport: options.viewport,
             force_clear: false,
             cursor_image_present: false,
@@ -126,15 +134,18 @@ where
     }
 
     pub fn claim(&mut self) -> io::Result<()> {
+        self.presented_cursor = None;
         self.backend.claim()
     }
 
     pub fn reconfigure(&mut self, config: Config) -> io::Result<()> {
+        self.presented_cursor = None;
         self.cursor_image_present = false;
         self.backend.reconfigure(config)
     }
 
     pub fn restore(&mut self) -> io::Result<()> {
+        self.presented_cursor = None;
         self.cursor_image_present = false;
         self.backend.restore()
     }
@@ -156,12 +167,14 @@ where
     }
 
     pub fn backend_mut(&mut self) -> &mut B {
+        self.presented_cursor = None;
         &mut self.backend
     }
 
     /// Obtains a difference between the previous and the current buffer and passes it to the
     /// current backend for drawing.
     pub fn flush(&mut self) -> io::Result<()> {
+        self.presented_cursor = None;
         if self.force_clear {
             self.cursor_image_present = false;
             self.backend.clear()?;
@@ -175,6 +188,7 @@ where
     /// Updates the Terminal so that internal buffers match the requested size. Requested size will
     /// be saved so the size can remain consistent when rendering.
     pub fn resize(&mut self, area: Rect) -> io::Result<()> {
+        self.presented_cursor = None;
         self.buffers[self.current].resize(area);
         self.buffers[1 - self.current].resize(area);
         self.viewport.area = area;
@@ -249,13 +263,37 @@ where
         metrics: WindowMetrics,
     ) -> io::Result<()> {
         use crate::backend::CursorGraphicsUpdate;
+        let cursor = PresentedCursor {
+            position: cursor_position,
+            kind: cursor_kind,
+        };
+        let graphics_unchanged = match &update {
+            CursorGraphicsUpdate::Unchanged => true,
+            CursorGraphicsUpdate::Image(None) => !self.cursor_image_present,
+            _ => false,
+        };
+        if !self.force_clear
+            && graphics_unchanged
+            && self.presented_cursor == Some(cursor)
+            && self.buffers[1 - self.current]
+                .diff_iter(&self.buffers[self.current])
+                .next()
+                .is_none()
+        {
+            self.swap_buffers();
+            return Ok(());
+        }
+
+        self.presented_cursor = None;
         // Ghostty's full erase also reclaims unplaced images. Normally prepare
         // outside synchronized output; on a full repaint upload after the erase
         // so the prepared image survives until placement.
         let prepare_after_clear = self.force_clear;
         if !prepare_after_clear {
             if let CursorGraphicsUpdate::Animation(animation) = &update {
-                self.backend.prepare_cursor_animation(animation)?;
+                self.backend
+                    .prepare_cursor_animation(animation)
+                    .inspect_err(|_| self.cursor_image_present = false)?;
             }
         }
         let present = match &update {
@@ -265,7 +303,7 @@ where
         };
         self.cursor_image_present = false;
         // One synchronized frame for the whole draw
-        self.synchronized(|terminal| {
+        let result = self.synchronized(|terminal| {
             terminal.flush()?;
             match update {
                 CursorGraphicsUpdate::Image(image) => terminal
@@ -286,15 +324,22 @@ where
                 CursorKind::Hidden => terminal.hide_cursor(),
                 kind => terminal.show_cursor(kind),
             }
-        })?;
+        });
+        if result.is_err() {
+            // Some cells may already have reached the terminal.
+            self.clear()?;
+            return result;
+        }
 
         self.cursor_image_present = present;
+        self.presented_cursor = Some(cursor);
+        self.swap_buffers();
+        Ok(())
+    }
 
-        // Swap buffers
+    fn swap_buffers(&mut self) {
         self.buffers[1 - self.current].reset();
         self.current = 1 - self.current;
-
-        Ok(())
     }
 
     /// Presents an animation frame without diffing or swapping the text buffers.
@@ -326,12 +371,19 @@ where
     }
 
     fn synchronized(&mut self, draw: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
-        self.backend.start_sync()?;
+        if let Err(error) = self.backend.start_sync() {
+            self.presented_cursor = None;
+            return Err(error);
+        }
         let result = draw(self);
         // Always release synchronized output, including when image/text writes fail.
         let end = self.backend.end_sync();
         let flush = self.backend.flush();
-        result.and(end).and(flush)
+        let result = result.and(end).and(flush);
+        if result.is_err() {
+            self.presented_cursor = None;
+        }
+        result
     }
 
     #[inline]
@@ -340,18 +392,21 @@ where
     }
 
     pub fn hide_cursor(&mut self) -> io::Result<()> {
+        self.presented_cursor = None;
         self.backend.hide_cursor()?;
         self.cursor_kind = CursorKind::Hidden;
         Ok(())
     }
 
     pub fn show_cursor(&mut self, kind: CursorKind) -> io::Result<()> {
+        self.presented_cursor = None;
         self.backend.show_cursor(kind)?;
         self.cursor_kind = kind;
         Ok(())
     }
 
     pub fn set_cursor(&mut self, x: u16, y: u16) -> io::Result<()> {
+        self.presented_cursor = None;
         self.backend.set_cursor(x, y)
     }
 
@@ -360,6 +415,7 @@ where
     /// The physical erase is deferred to the next `flush` so it shares a
     /// synchronized frame with the repaint.
     pub fn clear(&mut self) -> io::Result<()> {
+        self.presented_cursor = None;
         self.force_clear = true;
         // Reset the back buffer to make sure the next update will redraw everything.
         self.buffers[1 - self.current].reset();
@@ -382,6 +438,99 @@ mod cursor_graphics_tests {
     use super::*;
     use crate::backend::{CellSize, TestBackend};
     use helix_core::Position;
+
+    #[test]
+    fn no_op_frames_emit_nothing_and_keep_the_buffers_ready() {
+        let mut terminal = Terminal::new(TestBackend::new(8, 3)).unwrap();
+        let activity = |terminal: &Terminal<TestBackend>| {
+            let backend = terminal.backend();
+            (
+                backend.output_calls(),
+                backend.flush_calls(),
+                backend.draw_calls(),
+            )
+        };
+        let draw = |terminal: &mut Terminal<TestBackend>, pos, glyph| {
+            terminal.current_buffer_mut()[(0, 0)].set_symbol(glyph);
+            terminal.draw(Some(pos), CursorKind::Bar).unwrap();
+        };
+        draw(&mut terminal, (1, 0), "a");
+        let first = activity(&terminal);
+        for _ in 0..3 {
+            assert_eq!(terminal.current_buffer_mut()[(0, 0)].symbol.as_str(), " ");
+            draw(&mut terminal, (1, 0), "a");
+            assert_eq!(activity(&terminal), first);
+        }
+
+        draw(&mut terminal, (2, 0), "a");
+        assert_eq!(terminal.backend().cursor_position(), (2, 0));
+        assert_eq!(terminal.backend().flush_calls(), first.1 + 1);
+        draw(&mut terminal, (2, 0), "b");
+        assert_eq!(terminal.backend().buffer()[(0, 0)].symbol.as_str(), "b");
+        assert_eq!(terminal.backend().flush_calls(), first.1 + 2);
+
+        terminal.clear().unwrap();
+        draw(&mut terminal, (2, 0), "b");
+        assert_eq!(terminal.backend().buffer()[(0, 0)].symbol.as_str(), "b");
+        assert_eq!(terminal.backend().flush_calls(), first.1 + 3);
+
+        terminal.backend_mut().resize(10, 4);
+        terminal.autoresize().unwrap();
+        let before = activity(&terminal);
+        draw(&mut terminal, (2, 0), "b");
+        assert_eq!(terminal.backend().buffer()[(0, 0)].symbol.as_str(), "b");
+        assert_eq!(terminal.backend().flush_calls(), before.1 + 1);
+
+        terminal.hide_cursor().unwrap();
+        draw(&mut terminal, (2, 0), "b");
+        assert!(terminal.backend().cursor_visible());
+        assert_eq!(terminal.backend().flush_calls(), before.1 + 2);
+    }
+
+    #[test]
+    fn unchanged_graphics_frame_skips_output_but_removing_the_image_does_not() {
+        use crate::backend::CursorGraphicsUpdate;
+
+        let mut backend = TestBackend::new(10, 5);
+        backend.set_cursor_graphics_cell_size(Some(CellSize {
+            width: 8,
+            height: 16,
+        }));
+        let mut terminal = Terminal::new(backend).unwrap();
+        let metrics = terminal.backend().window_metrics().unwrap();
+        terminal
+            .draw_with_cursor_graphics_and_metrics(
+                None,
+                CursorKind::Hidden,
+                Some(&image()),
+                metrics,
+            )
+            .unwrap();
+        let before = (
+            terminal.backend().output_calls(),
+            terminal.backend().flush_calls(),
+        );
+        terminal
+            .draw_with_cursor_update_and_metrics(
+                None,
+                CursorKind::Hidden,
+                CursorGraphicsUpdate::Unchanged,
+                metrics,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                terminal.backend().output_calls(),
+                terminal.backend().flush_calls()
+            ),
+            before
+        );
+        assert!(terminal.backend().cursor_image().is_some());
+
+        terminal.draw(None, CursorKind::Hidden).unwrap();
+        assert!(terminal.backend().cursor_image().is_none());
+        assert_eq!(terminal.backend().flush_calls(), before.1 + 1);
+    }
 
     fn image() -> CursorImage<'static> {
         CursorImage {
@@ -471,5 +620,31 @@ mod cursor_graphics_tests {
         );
         assert!(!terminal.backend().synchronized_output_active());
         assert!(terminal.backend().cursor_image().is_none());
+    }
+
+    #[test]
+    fn failed_frame_invalidates_cursor_and_forces_the_next_repaint() {
+        let mut backend = TestBackend::new(10, 5);
+        backend.set_cursor_graphics_cell_size(Some(CellSize {
+            width: 8,
+            height: 16,
+        }));
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.current_buffer_mut()[(0, 0)].set_symbol("a");
+        terminal.draw(Some((2, 1)), CursorKind::Bar).unwrap();
+
+        terminal.current_buffer_mut()[(0, 0)].set_symbol("b");
+        let mut malformed = image();
+        malformed.width = 4;
+        terminal
+            .draw_with_cursor_graphics(Some((2, 1)), CursorKind::Bar, Some(&malformed))
+            .unwrap_err();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].symbol.as_str(), "b");
+        assert!(!terminal.backend().synchronized_output_active());
+
+        terminal.current_buffer_mut()[(0, 0)].set_symbol("a");
+        terminal.draw(Some((2, 1)), CursorKind::Bar).unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].symbol.as_str(), "a");
+        assert_eq!(terminal.backend().cursor_position(), (2, 1));
     }
 }

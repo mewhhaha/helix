@@ -375,11 +375,30 @@ fn directory_content_with_config_and_cancel(
     config: &helix_view::editor::Config,
     canceled: impl Fn() -> bool,
 ) -> Result<Vec<(PathBuf, bool)>, std::io::Error> {
+    let mut content = Vec::new();
+    visit_directory_entries(root, config, canceled, |path, is_dir| {
+        content.push((path, is_dir))
+    })?;
+    content.sort_by(|(path1, is_dir1), (path2, is_dir2)| (!is_dir1, path1).cmp(&(!is_dir2, path2)));
+
+    if root.parent().is_some() {
+        content.insert(0, (root.join(".."), true));
+    }
+
+    Ok(content)
+}
+
+fn visit_directory_entries(
+    root: &Path,
+    config: &helix_view::editor::Config,
+    canceled: impl Fn() -> bool,
+    mut visit: impl FnMut(PathBuf, bool),
+) -> std::io::Result<()> {
     use ignore::WalkBuilder;
 
     let mut walk_builder = WalkBuilder::new(root);
 
-    let mut content: Vec<(PathBuf, bool)> = walk_builder
+    walk_builder
         .hidden(config.file_explorer.hidden)
         .parents(config.file_explorer.parents)
         .ignore(config.file_explorer.ignore)
@@ -413,19 +432,13 @@ fn directory_content_with_config_and_cancel(
                 .ok()
                 .filter(|entry| entry.0 != root)
         })
-        .collect();
+        .for_each(|(path, is_dir)| visit(path, is_dir));
 
     if canceled() {
         return Err(std::io::Error::other("directory listing canceled"));
     }
 
-    content.sort_by(|(path1, is_dir1), (path2, is_dir2)| (!is_dir1, path1).cmp(&(!is_dir2, path2)));
-
-    if root.parent().is_some() {
-        content.insert(0, (root.join(".."), true));
-    }
-
-    Ok(content)
+    Ok(())
 }
 
 fn get_child_if_single_dir(path: &Path) -> Option<PathBuf> {

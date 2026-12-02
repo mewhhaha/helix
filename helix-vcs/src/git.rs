@@ -290,79 +290,109 @@ fn status(
         .ok_or_else(|| anyhow::anyhow!("working tree not found"))?
         .to_path_buf();
 
-    let status_platform = repo
+    use crate::status::ChangeKind;
+    use gix::diff::index::ChangeRef;
+    use gix::status::Item as StatusItem;
+    use std::{collections::BTreeMap, sync::atomic::Ordering};
+
+    let rewrites = Rewrites {
+        copies: None,
+        percentage: Some(0.5),
+        limit: 1000,
+        ..Default::default()
+    };
+    let status_iter = repo
         .status(gix::progress::Discard)?
-        // Here we discard the `status.showUntrackedFiles` config, as it makes little sense in
-        // our case to not list new (untracked) files. We could have respected this config
-        // if the default value weren't `Collapsed` though, as this default value would render
-        // the feature unusable to many.
         .untracked_files(UntrackedFiles::Files)
         .should_interrupt_owned(interrupt.clone())
-        // Turn on file rename detection, which is off by default.
-        .index_worktree_rewrites(Some(Rewrites {
-            copies: None,
-            percentage: Some(0.5),
-            limit: 1000,
-            ..Default::default()
-        }));
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Given(rewrites))
+        .index_worktree_rewrites(Some(rewrites))
+        .into_iter([])?;
 
-    // No filtering based on path
-    let empty_patterns = vec![];
-
-    let status_iter = status_platform.into_index_worktree_iter(empty_patterns)?;
-
+    let mut index_changes = BTreeMap::new();
+    let mut worktree_changes = BTreeMap::new();
     for item in status_iter {
-        if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+        if interrupt.load(Ordering::Relaxed) {
             break;
         }
         let item = match item {
             Ok(item) => item,
             Err(err) => {
                 if !f(Err(err.into())) {
-                    interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+                    interrupt.store(true, Ordering::Relaxed);
                     break;
                 }
                 continue;
             }
         };
-        let change = match item {
-            Item::Modification {
-                rela_path, status, ..
-            } => {
-                let path = work_dir.join(rela_path.to_path()?);
-                match status {
-                    EntryStatus::Conflict { .. } => FileChange::Conflict { path },
-                    EntryStatus::Change(Change::Removed) => FileChange::Deleted { path },
-                    EntryStatus::Change(Change::Modification { .. }) => {
-                        FileChange::Modified { path }
-                    }
-                    // Files marked with `git add --intent-to-add`. Such files
-                    // still show up as new in `git status`, so it's appropriate
-                    // to show them the same way as untracked files in the
-                    // "changed file" picker. One example of this being used
-                    // is Jujutsu, a Git-compatible VCS. It marks all new files
-                    // with `--intent-to-add` automatically.
-                    EntryStatus::IntentToAdd => FileChange::Untracked { path },
-                    _ => continue,
-                }
-            }
-            Item::DirectoryContents { entry, .. } if entry.status == Status::Untracked => {
-                FileChange::Untracked {
-                    path: work_dir.join(entry.rela_path.to_path()?),
-                }
-            }
-            Item::Rewrite {
-                source,
-                dirwalk_entry,
-                ..
-            } => FileChange::Renamed {
-                from_path: work_dir.join(source.rela_path().to_path()?),
-                to_path: work_dir.join(dirwalk_entry.rela_path.to_path()?),
+        let staged = matches!(item, StatusItem::TreeIndex(_));
+        let path = work_dir.join(item.location().to_path()?);
+        let kind = match item {
+            StatusItem::TreeIndex(change) => match change {
+                ChangeRef::Addition { .. } => ChangeKind::Added,
+                ChangeRef::Deletion { .. } => ChangeKind::Deleted,
+                ChangeRef::Modification { .. } => ChangeKind::Modified,
+                ChangeRef::Rewrite {
+                    source_location, ..
+                } => ChangeKind::Renamed {
+                    from: work_dir.join(source_location.to_path()?),
+                },
             },
-            _ => continue,
+            StatusItem::IndexWorktree(item) => match item {
+                Item::Modification { status, .. } => match status {
+                    EntryStatus::Conflict { .. } => ChangeKind::Conflict,
+                    EntryStatus::Change(Change::Removed) => ChangeKind::Deleted,
+                    EntryStatus::Change(_) => ChangeKind::Modified,
+                    EntryStatus::IntentToAdd => ChangeKind::Untracked,
+                    _ => continue,
+                },
+                Item::DirectoryContents { entry, .. } if entry.status == Status::Untracked => {
+                    ChangeKind::Untracked
+                }
+                Item::Rewrite { source, .. } => ChangeKind::Renamed {
+                    from: work_dir.join(source.rela_path().to_path()?),
+                },
+                _ => continue,
+            },
         };
+        if staged {
+            index_changes.insert(path, kind);
+        } else {
+            worktree_changes.insert(path, kind);
+        }
+    }
+
+    // Join by the displayed path first. A worktree rename may also continue
+    // an indexed change under a new name (including a second rename).
+    for (path, unstaged) in worktree_changes {
+        if interrupt.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let staged = index_changes.remove(&path).or_else(|| {
+            unstaged
+                .renamed_from()
+                .and_then(|from| index_changes.remove(from))
+        });
+        if !f(Ok(FileChange {
+            path,
+            staged,
+            unstaged: Some(unstaged),
+        })) {
+            interrupt.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+    for (path, staged) in index_changes {
+        let change = FileChange {
+            path,
+            staged: Some(staged),
+            unstaged: None,
+        };
+        if interrupt.load(Ordering::Relaxed) {
+            break;
+        }
         if !f(Ok(change)) {
-            interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+            interrupt.store(true, Ordering::Relaxed);
             break;
         }
     }

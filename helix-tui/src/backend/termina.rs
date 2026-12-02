@@ -668,7 +668,9 @@ impl Backend for TerminaBackend {
             write!(self.terminal, "{}", &cell.symbol)?;
         }
 
-        write!(self.terminal, "{}", Csi::Sgr(csi::Sgr::Reset))?;
+        if last_pos.is_some() {
+            write!(self.terminal, "{}", Csi::Sgr(csi::Sgr::Reset))?;
+        }
 
         Ok(())
     }

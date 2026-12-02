@@ -151,10 +151,26 @@ struct BreakpointSync {
     queued: Option<Vec<SourceBreakpoint>>,
 }
 
+// A TCP adapter belongs to startup until the registry publishes it. Afterwards
+// keep the existing detach behavior for established TCP sessions.
+#[derive(Debug)]
+struct AdapterProcess {
+    child: Child,
+    starting: bool,
+}
+
+impl Drop for AdapterProcess {
+    fn drop(&mut self) {
+        if self.starting {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Client {
     id: DebugAdapterId,
-    _process: Option<Child>,
+    process: Option<AdapterProcess>,
     server_tx: UnboundedSender<Payload>,
     request_counter: Arc<AtomicU64>,
     session_epoch: Arc<RequestEpoch>,
@@ -267,7 +283,10 @@ impl Client {
 
         let client = Self {
             id,
-            _process: process,
+            process: process.map(|child| AdapterProcess {
+                child,
+                starting: false,
+            }),
             server_tx,
             request_counter: Arc::new(AtomicU64::new(0)),
             session_epoch: Arc::default(),
@@ -303,7 +322,10 @@ impl Client {
     ) -> Result<(Self, UnboundedReceiver<(DebugAdapterId, Payload)>)> {
         let stream = TcpStream::connect(addr).await?;
         let (rx, tx) = stream.into_split();
-        Self::streams(Box::new(BufReader::new(rx)), Box::new(tx), None, id, None)
+        let (mut client, incoming) =
+            Self::streams(Box::new(BufReader::new(rx)), Box::new(tx), None, id, None)?;
+        client.socket = Some(addr);
+        Ok((client, incoming))
     }
 
     pub fn stdio(
@@ -363,7 +385,9 @@ impl Client {
         port_format: &str,
         id: DebugAdapterId,
     ) -> Result<(Self, UnboundedReceiver<(DebugAdapterId, Payload)>)> {
-        let port = Self::get_port().await.unwrap();
+        let port = Self::get_port()
+            .await
+            .ok_or_else(|| anyhow!("Could not allocate a debug adapter port"))?;
 
         let process = Command::new(cmd)
             .args(args)
@@ -375,26 +399,46 @@ impl Client {
             // Do not kill debug adapter when leaving, it should exit automatically
             .spawn()?;
 
-        // Wait for adapter to become ready for connection
-        time::sleep(time::Duration::from_millis(500)).await;
-        let socket = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
-        let stream = TcpStream::connect(socket).await?;
-
+        let mut process = AdapterProcess {
+            child: process,
+            starting: true,
+        };
+        let socket = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let deadline = time::Instant::now() + time::Duration::from_secs(5);
+        let mut delay = time::Duration::from_millis(10);
+        let stream = loop {
+            if let Some(status) = process.child.try_wait()? {
+                return Err(anyhow!(
+                    "Debug adapter exited before accepting a connection: {status}"
+                )
+                .into());
+            }
+            match time::timeout_at(deadline, TcpStream::connect(socket)).await {
+                Ok(Ok(stream)) => break stream,
+                Ok(Err(err)) if err.kind() != std::io::ErrorKind::ConnectionRefused => {
+                    return Err(err.into())
+                }
+                _ if time::Instant::now() >= deadline => {
+                    return Err(anyhow!("Timed out waiting for debug adapter at {socket}").into())
+                }
+                _ => {
+                    time::sleep_until(deadline.min(time::Instant::now() + delay)).await;
+                    delay = (delay * 2).min(time::Duration::from_millis(100));
+                }
+            }
+        };
         let (rx, tx) = stream.into_split();
-        let mut result = Self::streams(
-            Box::new(BufReader::new(rx)),
-            Box::new(tx),
-            None,
-            id,
-            Some(process),
-        );
+        let (mut client, incoming) =
+            Self::streams(Box::new(BufReader::new(rx)), Box::new(tx), None, id, None)?;
+        client.socket = Some(socket);
+        client.process = Some(process);
+        Ok((client, incoming))
+    }
 
-        // Set the socket address for the client
-        if let Ok((client, _)) = &mut result {
-            client.socket = Some(socket);
+    pub(crate) fn finish_startup(&mut self) {
+        if let Some(process) = &mut self.process {
+            process.starting = false;
         }
-
-        result
     }
 
     async fn recv(
@@ -403,18 +447,11 @@ impl Client {
         client_tx: UnboundedSender<(DebugAdapterId, Payload)>,
     ) {
         while let Some(msg) = server_rx.recv().await {
-            match msg {
-                Payload::Event(ev) => {
-                    client_tx
-                        .send((id, Payload::Event(ev)))
-                        .expect("Failed to send");
-                }
-                Payload::Response(_) => unreachable!(),
-                Payload::Request(req) => {
-                    client_tx
-                        .send((id, Payload::Request(req)))
-                        .expect("Failed to send");
-                }
+            if matches!(msg, Payload::Response(_)) {
+                unreachable!()
+            }
+            if client_tx.send((id, msg)).is_err() {
+                break;
             }
         }
     }

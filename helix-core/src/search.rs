@@ -15,11 +15,17 @@ pub struct ReverseSearchCache {
     capacity: usize,
 }
 
+impl Default for ReverseSearchCache {
+    fn default() -> Self {
+        Self::new(MAX_REVERSE_MATCHES)
+    }
+}
+
 impl ReverseSearchCache {
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.clamp(2, MAX_REVERSE_MATCHES);
         Self {
-            matches: VecDeque::with_capacity(capacity),
+            matches: VecDeque::new(),
             end: None,
             capacity,
         }

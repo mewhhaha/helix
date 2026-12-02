@@ -27,6 +27,8 @@ pub struct TestBackend {
     cleared_during_sync: bool,
     graphics_frames_synchronized: bool,
     draw_calls: usize,
+    output_calls: usize,
+    flush_calls: usize,
     metrics_queries: std::cell::Cell<usize>,
 }
 
@@ -89,6 +91,8 @@ impl TestBackend {
             cleared_during_sync: false,
             graphics_frames_synchronized: true,
             draw_calls: 0,
+            output_calls: 0,
+            flush_calls: 0,
             metrics_queries: std::cell::Cell::new(0),
         }
     }
@@ -141,6 +145,12 @@ impl TestBackend {
     }
     pub fn draw_calls(&self) -> usize {
         self.draw_calls
+    }
+    pub fn output_calls(&self) -> usize {
+        self.output_calls
+    }
+    pub fn flush_calls(&self) -> usize {
+        self.flush_calls
     }
     pub fn synchronized_output_active(&self) -> bool {
         self.synchronized
@@ -215,27 +225,32 @@ impl Backend for TestBackend {
     {
         self.draw_calls += 1;
         for (x, y, c) in content {
+            self.output_calls += 1;
             self.buffer[(x, y)] = c.clone();
         }
         Ok(())
     }
 
     fn hide_cursor(&mut self) -> Result<(), io::Error> {
+        self.output_calls += 1;
         self.cursor = false;
         Ok(())
     }
 
     fn show_cursor(&mut self, _kind: CursorKind) -> Result<(), io::Error> {
+        self.output_calls += 1;
         self.cursor = true;
         Ok(())
     }
 
     fn set_cursor(&mut self, x: u16, y: u16) -> Result<(), io::Error> {
+        self.output_calls += 1;
         self.pos = (x, y);
         Ok(())
     }
 
     fn clear(&mut self) -> Result<(), io::Error> {
+        self.output_calls += 1;
         self.cleared_during_sync = self.synchronized;
         self.draw_cursor_graphics(None)?;
         self.buffer.reset();
@@ -243,12 +258,14 @@ impl Backend for TestBackend {
     }
 
     fn start_sync(&mut self) -> Result<(), io::Error> {
+        self.output_calls += 1;
         self.synchronized = true;
         self.cleared_during_sync = false;
         Ok(())
     }
 
     fn end_sync(&mut self) -> Result<(), io::Error> {
+        self.output_calls += 1;
         self.synchronized = false;
         Ok(())
     }
@@ -266,6 +283,7 @@ impl Backend for TestBackend {
     }
 
     fn flush(&mut self) -> Result<(), io::Error> {
+        self.flush_calls += 1;
         Ok(())
     }
 
@@ -290,9 +308,11 @@ impl Backend for TestBackend {
                 rgba: image.rgba.to_vec(),
             });
             self.graphics_frame_count += 1;
+            self.output_calls += 1;
             self.graphics_frames_synchronized &= self.synchronized;
         } else if self.cursor_image.take().is_some() {
             self.graphics_delete_count += 1;
+            self.output_calls += 1;
         }
         Ok(())
     }

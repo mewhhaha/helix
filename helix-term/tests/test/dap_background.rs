@@ -56,9 +56,20 @@ fn event(name: &str, body: Value) -> Payload {
 type AdapterRequest = (Value, Arc<Mutex<OwnedWriteHalf>>);
 type RequestStream = tokio::sync::mpsc::UnboundedReceiver<AdapterRequest>;
 
-async fn test_adapter() -> anyhow::Result<(
-    helix_term::application::Application,
-    helix_dap::registry::DebugAdapterId,
+fn adapter_config() -> DebugAdapterConfig {
+    DebugAdapterConfig {
+        name: "test".into(),
+        transport: "tcp".into(),
+        command: String::new(),
+        args: Vec::new(),
+        port_arg: None,
+        templates: Vec::new(),
+        quirks: DebuggerQuirks::default(),
+    }
+}
+
+async fn listening_adapter() -> anyhow::Result<(
+    std::net::SocketAddr,
     RequestStream,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 )> {
@@ -85,20 +96,23 @@ async fn test_adapter() -> anyhow::Result<(
         }
         Ok::<_, anyhow::Error>(())
     });
+    Ok((address, requests, adapter))
+}
+
+async fn test_adapter() -> anyhow::Result<(
+    helix_term::application::Application,
+    helix_dap::registry::DebugAdapterId,
+    RequestStream,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+)> {
+    let (address, requests, adapter) = listening_adapter().await?;
     let mut app = AppBuilder::new().build()?;
-    let config = DebugAdapterConfig {
-        name: "test".into(),
-        transport: "tcp".into(),
-        command: String::new(),
-        args: Vec::new(),
-        port_arg: None,
-        templates: Vec::new(),
-        quirks: DebuggerQuirks::default(),
-    };
+    let config = adapter_config();
     let id = app
         .editor
         .debug_adapters
-        .start_client(Some(address), &config, false)?;
+        .start_client(Some(address), &config, false)
+        .await?;
     app.editor.debug_adapters.set_active_client(id);
     Ok((app, id, requests, adapter))
 }
@@ -320,5 +334,180 @@ async fn empty_breakpoint_configuration_finishes_immediately() -> anyhow::Result
     assert_eq!(done.0["command"], "configurationDone");
     reply(&done.1, &done.0, json!({})).await?;
     adapter.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_start_publishes_the_client_and_launches_with_the_requested_arguments(
+) -> anyhow::Result<()> {
+    let (address, mut requests, adapter) = listening_adapter().await?;
+    let mut app = AppBuilder::new().build()?;
+    let args = json!({"program": "example"});
+    let id = app.editor.start_debug_adapter(
+        Some(address),
+        adapter_config(),
+        helix_dap::ConnectionType::Launch,
+        args.clone(),
+    );
+    assert!(app.editor.debug_adapters.get_client(id).is_none());
+    let (launch, writer) = next_request(&mut app, &mut requests).await?;
+    assert_eq!(launch["command"], "launch");
+    assert_eq!(launch["arguments"], args);
+    assert_eq!(
+        app.editor.debug_adapters.get_active_client().unwrap().id(),
+        id
+    );
+    reply(&writer, &launch, json!({})).await?;
+    adapter.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reverse_start_debugging_replies_after_child_attach_without_stalling_parent(
+) -> anyhow::Result<()> {
+    let (mut app, parent, mut parent_requests, parent_adapter) = test_adapter().await?;
+    let child = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    app.editor
+        .debug_adapters
+        .get_client_mut(parent)
+        .unwrap()
+        .socket = Some(child.local_addr()?);
+    let request = serde_json::from_value(json!({
+        "type":"request", "seq":42, "command":"startDebugging",
+        "arguments":{"request":"attach","configuration":{"processId":12}}
+    }))?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        app.editor.handle_debugger_message(parent, request),
+    )
+    .await?;
+    // The handler returned before the child accepted, let alone replied to initialize.
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(2), child.accept()).await??;
+    let (reader, writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    let writer = Arc::new(Mutex::new(writer));
+    let initialize =
+        tokio::time::timeout(Duration::from_secs(2), read_request(&mut reader)).await??;
+    assert_eq!(initialize["command"], "initialize");
+    reply(&writer, &initialize, json!({})).await?;
+    let attach = tokio::time::timeout(Duration::from_secs(2), async {
+        let request = read_request(&mut reader);
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                request = &mut request => break request,
+                event = app.editor.wait_event() => { app.handle_editor_event(event).await; }
+            }
+        }
+    })
+    .await??;
+    assert_eq!(attach["command"], "attach");
+    assert_eq!(attach["arguments"]["processId"], 12);
+    assert!(matches!(
+        parent_requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    reply(&writer, &attach, json!({})).await?;
+    let (response, _) = next_request(&mut app, &mut parent_requests).await?;
+    assert_eq!(response["request_seq"], 42);
+    assert_eq!(response["success"], true);
+    assert_eq!(
+        app.editor.debug_adapters.get_active_client().unwrap().id(),
+        parent
+    );
+    parent_adapter.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_handshake_discards_the_prepared_client() -> anyhow::Result<()> {
+    let (address, _requests, adapter) = listening_adapter().await?;
+    let mut registry = helix_dap::registry::Registry::new();
+    let (id, start) = registry.reserve_start(Some(address), adapter_config(), false);
+    let started = tokio::time::timeout(Duration::from_secs(2), start)
+        .await?
+        .unwrap()?;
+    assert!(registry.cancel_startup());
+    assert!(registry.finish_start(id, Ok(started)).is_none());
+    assert!(registry.get_client(id).is_none());
+    // The fixture was blocked reading the next frame when the client was dropped.
+    assert!(tokio::time::timeout(Duration::from_secs(2), adapter)
+        .await??
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_during_initialize_releases_connection_without_publishing(
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut app = AppBuilder::new().build()?;
+    let id = app.editor.start_debug_adapter(
+        Some(listener.local_addr()?),
+        adapter_config(),
+        helix_dap::ConnectionType::Launch,
+        json!({}),
+    );
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+    let mut reader = BufReader::new(stream);
+    let request = tokio::time::timeout(Duration::from_secs(2), read_request(&mut reader)).await??;
+    assert_eq!(request["command"], "initialize");
+    assert!(app.editor.debug_adapters.get_client(id).is_none());
+    assert!(app.editor.debug_adapters.cancel_startup());
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), reader.read(&mut byte)).await??,
+        0
+    );
+    assert!(app.editor.debug_adapters.get_active_client().is_none());
+    Ok(())
+}
+
+// The test executable doubles as a portable TCP adapter process. Libtest's
+// skip filters carry fixture arguments without a shell or external interpreter.
+#[test]
+fn tcp_adapter_subprocess() {
+    let Some(port) =
+        std::env::args().find_map(|arg| arg.strip_prefix("dap-fixture-port-")?.parse::<u16>().ok())
+    else {
+        return;
+    };
+    if std::env::args().any(|arg| arg == "dap-delay-listen") {
+        std::thread::sleep(Duration::from_millis(650));
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    // Stay alive until the client releases its connection.
+    let mut byte = [0];
+    let _ = std::io::Read::read(&mut stream, &mut byte);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_startup_probes_immediate_and_delayed_listeners_and_detects_exit() -> anyhow::Result<()>
+{
+    let binary = std::env::current_exe()?;
+    let binary = binary.to_str().unwrap();
+    for delayed in [false, true] {
+        let mut args = vec!["--exact", "test::dap_background::tcp_adapter_subprocess"];
+        if delayed {
+            args.extend(["--skip", "dap-delay-listen"]);
+        }
+        let (client, _) = helix_dap::Client::tcp_process(
+            binary,
+            args,
+            "--skip dap-fixture-port-{}",
+            Default::default(),
+        )
+        .await?;
+        assert!(client.socket.is_some());
+    }
+    let result = helix_dap::Client::tcp_process(
+        binary,
+        vec!["--list"],
+        "--skip dap-fixture-port-{}",
+        Default::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(err) if err.to_string().contains("exited before accepting")));
     Ok(())
 }

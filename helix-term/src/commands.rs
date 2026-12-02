@@ -1430,7 +1430,6 @@ fn goto_file_impl(cx: &mut Context, action: Action) {
     }
 
     if !resolve_requests.is_empty() {
-        let rel_path = rel_path.clone();
         cx.jobs.callback(async move {
             let mut targets = Vec::new();
             let mut seen = HashSet::new();
@@ -1453,7 +1452,7 @@ fn goto_file_impl(cx: &mut Context, action: Action) {
             Ok(Callback::EditorCompositor(Box::new(
                 move |editor, compositor| {
                     for target in targets {
-                        open_url_in_callback(editor, compositor, target, action, &rel_path);
+                        open_url_in_callback(editor, compositor, target, action);
                     }
                 },
             )))
@@ -1515,21 +1514,13 @@ fn goto_file_impl(cx: &mut Context, action: Action) {
 /// Opens the given url. If the URL points to a valid textual file it is open in helix.
 /// Otherwise, the file is open using external program.
 fn open_url(cx: &mut Context, url: Url, action: Action) {
-    let doc = doc!(cx.editor);
-    let rel_path = doc
-        .relative_path()
-        .map(|path| path.parent().unwrap().to_path_buf())
-        .unwrap_or_default();
-
-    if should_open_url_externally(&url) {
+    let Some(path) = local_text_path(&url) else {
         return cx.jobs.callback(crate::open_external_url_callback(url));
-    }
-
-    let path = &rel_path.join(url.path());
+    };
     if path.is_dir() {
-        let picker = ui::file_picker(cx.editor, path.into());
+        let picker = ui::file_picker(cx.editor, path);
         cx.push_layer(Box::new(overlaid(picker)));
-    } else if let Err(e) = cx.editor.open(path, action) {
+    } else if let Err(e) = cx.editor.open(&path, action) {
         cx.editor.set_error(format!("Open file failed: {:?}", e));
     }
 }
@@ -1544,9 +1535,8 @@ fn open_url_in_callback(
     compositor: &mut Compositor,
     url: Url,
     action: Action,
-    rel_path: &Path,
 ) {
-    if should_open_url_externally(&url) {
+    let Some(path) = local_text_path(&url) else {
         tokio::spawn(async move {
             match crate::open_external_url_callback(url).await {
                 Ok(callback) => job::dispatch_callback(callback).await,
@@ -1554,35 +1544,26 @@ fn open_url_in_callback(
             }
         });
         return;
-    }
-
-    let path = &rel_path.join(url.path());
+    };
     if path.is_dir() {
-        let picker = ui::file_picker(editor, path.into());
+        let picker = ui::file_picker(editor, path);
         compositor.push(Box::new(overlaid(picker)));
-    } else if let Err(e) = editor.open(path, action) {
+    } else if let Err(e) = editor.open(&path, action) {
         editor.set_error(format!("Open file failed: {:?}", e));
     }
 }
 
-/// Returns whether a URL should opened externally.
-///
-/// Non-`file` URLs always open externally. `file` URLs are opened externally
-/// only when the target looks like a binary file (a non-textual file that can't
-/// be viewed in helix).
-fn should_open_url_externally(url: &Url) -> bool {
-    if url.scheme() != "file" {
-        return true;
-    }
-
-    let is_binary = std::fs::File::open(url.path()).and_then(|file| {
+/// Decode the local path once for both the content probe and the editor.
+fn local_text_path(url: &Url) -> Option<PathBuf> {
+    let path = url.to_file_path().ok()?;
+    let is_binary = std::fs::File::open(&path).and_then(|file| {
         // Read up to 1kb to detect the content type
         let mut read_buffer = Vec::new();
         let n = file.take(1024).read_to_end(&mut read_buffer)?;
         Ok(crate::is_binary(&read_buffer[..n]))
     });
 
-    matches!(is_binary, Ok(true))
+    (!matches!(is_binary, Ok(true))).then_some(path)
 }
 
 fn extend_word_impl<F>(cx: &mut Context, extend_fn: F)
@@ -2425,50 +2406,95 @@ fn searcher(cx: &mut Context, direction: Direction) {
     );
 }
 
+struct CachedSearch {
+    text: Rope,
+    version: i32,
+    query: String,
+    case_insensitive: bool,
+    crlf: bool,
+    regex: rope::Regex,
+    reverse: search::ReverseSearchCache,
+}
+
+impl CachedSearch {
+    fn prepare<'a>(
+        slot: &'a mut Option<Self>,
+        text: &Rope,
+        version: i32,
+        query: &str,
+        case_insensitive: bool,
+        crlf: bool,
+    ) -> Option<&'a mut Self> {
+        if !slot.as_ref().is_some_and(|entry| {
+            entry.version == version
+                && entry.text.is_instance(text)
+                && entry.query == query
+                && entry.case_insensitive == case_insensitive
+                && entry.crlf == crlf
+        }) {
+            let regex = rope::RegexBuilder::new()
+                .syntax(
+                    rope::Config::new()
+                        .case_insensitive(case_insensitive)
+                        .multi_line(true)
+                        .crlf(crlf),
+                )
+                .build(query)
+                .ok()?;
+            *slot = Some(Self {
+                text: text.clone(),
+                version,
+                query: query.into(),
+                case_insensitive,
+                crlf,
+                regex,
+                reverse: search::ReverseSearchCache::default(),
+            });
+        }
+        slot.as_mut()
+    }
+}
+
 fn search_next_or_prev_impl(cx: &mut Context, movement: Movement, direction: Direction) {
+    thread_local! {
+        static SEARCH: std::cell::RefCell<Option<CachedSearch>> = const { std::cell::RefCell::new(None) };
+    }
     let count = cx.count();
     let register = cx
         .register
         .unwrap_or(cx.editor.registers.last_search_register);
     let config = cx.editor.config();
-    let scrolloff = config.scrolloff;
-    if let Some(query) = cx.editor.registers.first(register, cx.editor) {
-        let search_config = &config.search;
-        let case_insensitive = if search_config.smart_case {
-            !query.chars().any(char::is_uppercase)
-        } else {
-            false
+    SEARCH.with_borrow_mut(|slot| {
+        let Some(query) = cx.editor.registers.first(register, cx.editor) else {
+            return;
         };
-        let wrap_around = search_config.wrap_around;
-        let is_crlf = doc!(cx.editor).line_ending == LineEnding::Crlf;
-        if let Ok(regex) = rope::RegexBuilder::new()
-            .syntax(
-                rope::Config::new()
-                    .case_insensitive(case_insensitive)
-                    .multi_line(true)
-                    .crlf(is_crlf),
-            )
-            .build(&query)
-        {
-            let mut reverse_cache = (direction == Direction::Backward && count > 1)
-                .then(|| search::ReverseSearchCache::new(count.saturating_add(2)));
-            for _ in 0..count {
-                search_impl_with_cache(
-                    cx.editor,
-                    &regex,
-                    movement,
-                    direction,
-                    scrolloff,
-                    wrap_around,
-                    true,
-                    reverse_cache.as_mut(),
-                );
-            }
-        } else {
-            let error = format!("Invalid regex: {}", query);
+        let doc = doc!(cx.editor);
+        let insensitive = config.search.smart_case && !query.chars().any(char::is_uppercase);
+        let Some(entry) = CachedSearch::prepare(
+            slot,
+            doc.text(),
+            doc.version(),
+            &query,
+            insensitive,
+            doc.line_ending == LineEnding::Crlf,
+        ) else {
+            let error = format!("Invalid regex: {query}");
             cx.editor.set_error(error);
+            return;
+        };
+        for _ in 0..count {
+            search_impl_with_cache(
+                cx.editor,
+                &entry.regex,
+                movement,
+                direction,
+                config.scrolloff,
+                config.search.wrap_around,
+                true,
+                (direction == Direction::Backward).then_some(&mut entry.reverse),
+            );
         }
-    }
+    });
 }
 
 fn search_next(cx: &mut Context) {
@@ -3564,40 +3590,45 @@ fn changed_file_picker(cx: &mut Context) {
     let deleted = cx.editor.theme.get("diff.minus");
     let renamed = cx.editor.theme.get("diff.delta.moved");
 
+    fn status_cell(label: Option<&'static str>, data: &FileChangeData) -> Cell<'static> {
+        let Some(label) = label else { return "".into() };
+        let style = match label {
+            "added" | "untracked" => data.style_untracked,
+            "conflict" => data.style_conflict,
+            "deleted" => data.style_deleted,
+            "renamed" => data.style_renamed,
+            _ => data.style_modified,
+        };
+        Span::styled(label, style).into()
+    }
     let columns = [
-        PickerColumn::new("change", |change: &FileChange, data: &FileChangeData| {
-            match change {
-                FileChange::Untracked { .. } => Span::styled("+ untracked", data.style_untracked),
-                FileChange::Modified { .. } => Span::styled("~ modified", data.style_modified),
-                FileChange::Conflict { .. } => Span::styled("x conflict", data.style_conflict),
-                FileChange::Deleted { .. } => Span::styled("- deleted", data.style_deleted),
-                FileChange::Renamed { .. } => Span::styled("> renamed", data.style_renamed),
-            }
-            .into()
+        PickerColumn::new("staged", |change: &FileChange, data| {
+            status_cell(change.staged.as_ref().map(|kind| kind.label()), data)
+        }),
+        PickerColumn::new("unstaged", |change: &FileChange, data| {
+            status_cell(change.unstaged.as_ref().map(|kind| kind.label()), data)
         }),
         PickerColumn::new("path", |change: &FileChange, data: &FileChangeData| {
-            let display_path = |path: &PathBuf| {
-                path.strip_prefix(&data.cwd)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string()
-            };
-            match change {
-                FileChange::Untracked { path } => display_path(path),
-                FileChange::Modified { path } => display_path(path),
-                FileChange::Conflict { path } => display_path(path),
-                FileChange::Deleted { path } => display_path(path),
-                FileChange::Renamed { from_path, to_path } => {
-                    format!("{} -> {}", display_path(from_path), display_path(to_path))
-                }
-            }
-            .into()
+            let names = change
+                .staged
+                .iter()
+                .chain(&change.unstaged)
+                .filter_map(|kind| kind.renamed_from())
+                .chain(std::iter::once(change.path()))
+                .map(|path| {
+                    path.strip_prefix(&data.cwd)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                })
+                .collect::<Vec<_>>();
+            names.join(" -> ").into()
         }),
     ];
 
     let mut picker = Picker::new(
         columns,
-        1, // path
+        2, // path
         [],
         FileChangeData {
             cwd: cwd.clone(),
@@ -7290,5 +7321,53 @@ fn lsp_or_syntax_workspace_symbol_picker(cx: &mut Context) {
         lsp::workspace_symbol_picker(cx);
     } else {
         syntax_workspace_symbol_picker(cx);
+    }
+}
+
+#[cfg(test)]
+mod repeat_search_and_link_tests {
+    use super::*;
+
+    #[test]
+    fn repeat_search_reuses_unchanged_entry_and_invalidates_on_edits_and_query_changes() {
+        let mut slot = None;
+        let mut text = Rope::from_str("aa xx aa");
+        let entry = CachedSearch::prepare(&mut slot, &text, 0, "aa", false, false).unwrap();
+        let key = entry.query.as_ptr();
+        let reverse = |entry: &mut CachedSearch, text: &Rope, end| {
+            entry
+                .reverse
+                .find(&entry.regex, text.slice(..), end)
+                .map(|m| m.start())
+        };
+        assert_eq!(reverse(entry, &text, 8), Some(6));
+        let entry = CachedSearch::prepare(&mut slot, &text, 0, "aa", false, false).unwrap();
+        assert_eq!(entry.query.as_ptr(), key);
+        assert_eq!(reverse(entry, &text, 6), Some(0));
+        assert_eq!(reverse(entry, &text, 0), None);
+        entry.reverse.clear(); // wraparound scans a suffix separately
+        assert_eq!(reverse(entry, &text, 8), Some(6));
+
+        text.remove(6..8);
+        text.insert(6, "xx");
+        let entry = CachedSearch::prepare(&mut slot, &text, 1, "aa", false, false).unwrap();
+        assert_eq!(reverse(entry, &text, 8), Some(0));
+        let entry = CachedSearch::prepare(&mut slot, &text, 1, "xx", false, false).unwrap();
+        assert_eq!(reverse(entry, &text, 8), Some(6));
+        let other = Rope::from_str("xx aa aa");
+        let entry = CachedSearch::prepare(&mut slot, &other, 1, "xx", false, false).unwrap();
+        assert_eq!(reverse(entry, &other, 8), Some(0));
+    }
+
+    #[test]
+    fn document_link_probes_the_decoded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a # b");
+        let url = Url::from_file_path(&path).unwrap();
+        let url = Url::parse(&format!("{url}?query#anchor")).unwrap();
+        std::fs::write(&path, "text").unwrap();
+        assert_eq!(local_text_path(&url).as_ref(), Some(&path));
+        std::fs::write(&path, [0; 128]).unwrap();
+        assert_eq!(local_text_path(&url), None);
     }
 }

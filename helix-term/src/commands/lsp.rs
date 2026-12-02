@@ -1482,6 +1482,12 @@ fn compute_inlay_hints_for_view(
                         // Skip inlay hints that have no "real" position
                         None => continue,
                     };
+                // Attach a hint inside a grapheme before the whole grapheme.
+                // Snapping backwards is monotonic, so each layer stays sorted.
+                let char_idx = helix_core::graphemes::ensure_grapheme_boundary_prev(
+                    doc_text.slice(..),
+                    char_idx,
+                );
 
                 let mut label = match hint.label {
                     lsp::InlayHintLabel::String(s) => s,

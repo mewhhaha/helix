@@ -137,6 +137,7 @@ impl Url {
             return Err(());
         }
         let rest = self.0["file:".len()..].strip_prefix("//").ok_or(())?;
+        let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, ""),
@@ -288,6 +289,23 @@ mod tests {
         // authority present
         let url = Url::parse("file://host/path?q#frag").unwrap();
         assert_eq!(url.path(), "/path");
+    }
+
+    #[test]
+    fn file_path_decodes_only_the_path_component() {
+        #[cfg(not(windows))]
+        let cases = [("file:///tmp/a%20b%23c", "/tmp/a b#c")];
+        #[cfg(windows)]
+        let cases = [
+            ("file:///C:/a%20b%23c", r"C:\a b#c"),
+            ("file://server/share/a%20b%23c", r"\\server\share\a b#c"),
+        ];
+        for (uri, path) in cases {
+            for suffix in ["?query=/other#fragment", "#fragment?query", ""] {
+                let url = Url::parse(&format!("{uri}{suffix}")).unwrap();
+                assert_eq!(url.to_file_path().unwrap(), Path::new(path));
+            }
+        }
     }
 
     #[test]
