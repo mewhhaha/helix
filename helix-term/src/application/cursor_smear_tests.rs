@@ -804,3 +804,38 @@ async fn automatic_help_appearing_before_a_redraw_pauses_the_pending_pixel_frame
     assert!(app.close().await.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn editor_frames_upload_until_settled_and_refresh_after_invalidation() -> anyhow::Result<()> {
+    let mut app = application(1000, true).await?;
+    let uploads = |app: &Application| app.terminal.backend().graphics_frame_count();
+    let initial = uploads(&app);
+    app.render().await;
+    app.render().await;
+    assert_eq!(uploads(&app), initial);
+
+    set_selection(&mut app, Selection::point(12));
+    app.render().await;
+    assert_eq!(uploads(&app), initial + 1);
+    let now = tokio::time::Instant::now();
+    let metrics = app.terminal.backend().window_metrics()?;
+    for (index, ms) in [16, 32, 2000].into_iter().enumerate() {
+        app.paint_cursor_smear(now + Duration::from_millis(ms), metrics);
+        assert_eq!(uploads(&app), initial + 2 + index);
+        assert_eq!(app.cursor_smear_frame.is_some(), ms < 2000);
+    }
+    app.render().await;
+    app.render().await;
+    assert_eq!(uploads(&app), initial + 4);
+
+    app.compositor.full_redraw = true;
+    app.render().await;
+    assert_eq!(uploads(&app), initial + 5);
+    app.terminal.backend_mut().resize(100, 30);
+    app.render().await;
+    assert_eq!(uploads(&app), initial + 6);
+    app.render().await;
+    assert_eq!(uploads(&app), initial + 6);
+    assert!(app.close().await.is_empty());
+    Ok(())
+}

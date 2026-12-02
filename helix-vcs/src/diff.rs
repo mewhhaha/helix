@@ -1,12 +1,13 @@
 use std::iter::Peekable;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use helix_core::Rope;
 use helix_event::RenderLockGuard;
 use imara_diff::Algorithm;
-use parking_lot::{RwLock, RwLockReadGuard};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::diff::worker::DiffWorker;
 
@@ -23,10 +24,32 @@ pub fn diff_hunks(base: &Rope, current: &Rope) -> Option<Vec<Hunk>> {
     Some(diff.hunks().collect())
 }
 
-struct Event {
-    text: Rope,
-    is_base: bool,
+#[derive(Debug, Default)]
+struct Pending {
+    base: Option<Rope>,
+    doc: Option<Rope>,
     render_lock: Option<RenderLockGuard>,
+    updated: Option<Instant>,
+    closed: bool,
+}
+
+#[derive(Debug, Default)]
+struct Mailbox {
+    pending: Mutex<Pending>,
+    changed: Notify,
+}
+
+// All cloned handles share this sender. Only its last drop closes the worker.
+#[derive(Debug)]
+struct Sender(Weak<Mailbox>);
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        if let Some(mailbox) = self.0.upgrade() {
+            mailbox.pending.lock().closed = true;
+            mailbox.changed.notify_one();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -40,7 +63,7 @@ struct DiffInner {
 /// Representation of a diff that can be updated.
 #[derive(Clone, Debug)]
 pub struct DiffHandle {
-    channel: UnboundedSender<Event>,
+    sender: Arc<Sender>,
     diff: Arc<RwLock<DiffInner>>,
     inverted: bool,
 }
@@ -51,15 +74,16 @@ impl DiffHandle {
     }
 
     fn new_with_handle(diff_base: Rope, doc: Rope) -> (DiffHandle, JoinHandle<()>) {
-        let (sender, receiver) = unbounded_channel();
+        let mailbox = Arc::new(Mailbox::default());
+        let sender = Arc::new(Sender(Arc::downgrade(&mailbox)));
         let diff: Arc<RwLock<DiffInner>> = Arc::default();
         let worker = DiffWorker {
-            channel: receiver,
+            mailbox,
             diff: diff.clone(),
         };
         let handle = tokio::spawn(worker.run(diff_base, doc));
         let differ = DiffHandle {
-            channel: sender,
+            sender,
             diff,
             inverted: false,
         };
@@ -102,12 +126,22 @@ impl DiffHandle {
         is_base: bool,
         render_lock: Option<RenderLockGuard>,
     ) -> bool {
-        let event = Event {
-            text,
-            is_base,
-            render_lock,
+        let Some(mailbox) = self.sender.0.upgrade() else {
+            return false;
         };
-        self.channel.send(event).is_ok()
+        let mut pending = mailbox.pending.lock();
+        if is_base {
+            pending.base = Some(text);
+        } else {
+            pending.doc = Some(text);
+        }
+        if pending.render_lock.is_none() {
+            pending.render_lock = render_lock;
+        }
+        pending.updated = Some(Instant::now());
+        drop(pending);
+        mailbox.changed.notify_one();
+        true
     }
 }
 

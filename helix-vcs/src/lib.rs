@@ -66,6 +66,27 @@ impl DiffProviderRegistry {
             .get_review_base(file, reference, trust_full, cancel)
     }
 
+    pub fn head_commit(
+        &self,
+        file: &Path,
+        trust_full: bool,
+        cancel: &helix_event::TaskHandle,
+    ) -> Result<String> {
+        match self
+            .providers
+            .first()
+            .copied()
+            .unwrap_or(DiffProvider::None)
+        {
+            #[cfg(feature = "git")]
+            DiffProvider::Git => git::get_head_commit(file, trust_full, cancel),
+            DiffProvider::None => {
+                let _ = (file, trust_full, cancel);
+                bail!("Git diff support is not available")
+            }
+        }
+    }
+
     pub fn revision_file(
         &self,
         file: &Path,

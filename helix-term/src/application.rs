@@ -108,7 +108,6 @@ pub struct Application {
     cursor_smear: ui::cursor_graphics::CursorGraphics<CursorSmearEditorIdentity>,
     cursor_smear_last_position: Option<(CursorSmearIdentity, usize)>,
     cursor_smear_frame: Option<CursorSmearFrame>,
-    cursor_smear_terminal_color: Option<Color>,
     pending_lsp_messages: std::collections::VecDeque<diagnostic_batch::PreparedMessage>,
     lsp_preparation: Option<tokio::task::JoinHandle<Vec<diagnostic_batch::PreparedMessage>>>,
 }
@@ -288,7 +287,6 @@ impl Application {
             cursor_smear: Default::default(),
             cursor_smear_last_position: None,
             cursor_smear_frame: None,
-            cursor_smear_terminal_color: None,
             pending_lsp_messages: Default::default(),
             lsp_preparation: None,
         };
@@ -423,9 +421,9 @@ impl Application {
                     }
                 }
                 let terminal_playback = self.terminal.backend().supports_cursor_animation();
-                if terminal_playback
-                    && !changed
-                    && self.cursor_smear_terminal_color == Some(color)
+                if !changed
+                    && (terminal_playback || !self.cursor_smear.is_active(now.into_std()))
+                    && self.cursor_smear.settled_color == Some(color)
                     && !self.terminal.cursor_graphics_invalidated()
                 {
                     self.terminal
@@ -452,6 +450,7 @@ impl Application {
                     self.cursor_smear
                         .start_terminal_playback(tokio::time::Instant::now().into_std());
                     graphics_drawn = true;
+                    self.cursor_smear.settled_color = Some(color);
                 } else if let Some(image) = self.cursor_smear.frame(color, now.into_std()) {
                     self.terminal
                         .draw_with_cursor_graphics_and_metrics(
@@ -462,10 +461,11 @@ impl Application {
                         )
                         .unwrap();
                     graphics_drawn = true;
+                    self.cursor_smear.settled_color =
+                        (!self.cursor_smear.is_active(now.into_std())).then_some(color);
                 }
-                self.cursor_smear_terminal_color =
-                    (terminal_playback && graphics_drawn).then_some(color);
-                self.cursor_smear_frame = (!terminal_playback
+                self.cursor_smear_frame = (graphics_drawn
+                    && self.cursor_smear.settled_color.is_none()
                     && self.cursor_smear.is_active(now.into_std()))
                 .then_some(CursorSmearFrame {
                     area,
@@ -482,7 +482,7 @@ impl Application {
             }
         }
         if !graphics_drawn {
-            self.cursor_smear_terminal_color = None;
+            self.cursor_smear.settled_color = None;
             if graphics_context.is_none() || graphics_enabled {
                 self.cursor_smear.clear();
                 self.cursor_smear_last_position = None;
@@ -606,11 +606,16 @@ impl Application {
             self.terminal
                 .draw_cursor_graphics_with_metrics(None, metrics)
                 .unwrap();
+            self.cursor_smear.settled_color = None;
+            self.cursor_smear_frame = None;
             helix_event::request_redraw();
+            return;
         }
         if self.cursor_smear.is_active(now.into_std()) {
+            self.cursor_smear.settled_color = None;
             frame.next_frame = now + CURSOR_SMEAR_FRAME_INTERVAL;
         } else {
+            self.cursor_smear.settled_color = Some(frame.color);
             // The settled cursor remains visible, with no animation timer.
             self.cursor_smear_frame = None;
         }

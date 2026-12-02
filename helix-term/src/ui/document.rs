@@ -75,6 +75,7 @@ pub fn render_text(
         .0
         .row;
 
+    let resume_horizontally = !text_fmt.soft_wrap && row_off == 0;
     let mut formatter = DocumentFormatter::new_at_visual_checkpoint(
         text,
         text_fmt,
@@ -82,13 +83,28 @@ pub fn render_text(
         anchor,
         Position::new(
             row_off,
-            if text_fmt.soft_wrap {
-                0
-            } else {
+            if resume_horizontally {
                 renderer.offset.col
+            } else {
+                0
             },
         ),
     );
+    let mut reached_view_top = false;
+    if resume_horizontally && formatter.next_char_pos() > formatter.block_start() {
+        // A warm checkpoint can lie beyond a decoration in the clipped prefix.
+        decorations.prepare_for_rendering(formatter.block_start());
+        let first_anchor = decorations.next_anchor();
+        if first_anchor < formatter.next_char_pos() {
+            formatter = DocumentFormatter::new_at_prev_checkpoint(
+                text,
+                text_fmt,
+                text_annotations,
+                first_anchor,
+            );
+        }
+        reached_view_top = true;
+    }
     let mut syntax_highlighter =
         SyntaxHighlighter::new(syntax_highlighter, text, theme, renderer.text_style);
     let mut overlay_highlighter = OverlayHighlighter::new(overlay_highlights, theme);
@@ -99,14 +115,13 @@ pub fn render_text(
         visual_line: usize::MAX,
     };
     let mut last_line_end = 0;
-    let resumed_indent = if text_fmt.soft_wrap {
-        None
-    } else {
+    let resumed_indent = if resume_horizontally {
         formatter.rendered_indent()
+    } else {
+        None
     };
     let mut is_in_indent_area = resumed_indent.is_none();
     let mut last_line_indent_level = resumed_indent.unwrap_or(0);
-    let mut reached_view_top = false;
     let mut tail_checked_line = usize::MAX;
 
     loop {
@@ -205,8 +220,38 @@ pub fn render_text(
                         last_line_indent_level = indent;
                     }
                 }
-            } else if !renderer.draw_indent_guides || !is_in_indent_area {
+            } else if (!renderer.draw_indent_guides || !is_in_indent_area)
+                && !decorations.needs_line_width()
+            {
                 formatter.skip_plain_line_tail(decorations.next_anchor());
+            }
+        }
+        let next = formatter.next_visual_pos();
+        if !text_fmt.soft_wrap
+            && next.row == grapheme.visual_pos.row + row_off
+            && grapheme.visual_pos.row >= renderer.offset.row
+        {
+            // Only discard cells wholly outside the viewport. The next
+            // decoration and any partially visible wide grapheme still run.
+            let distance = if next.col < renderer.offset.col {
+                renderer.offset.col - next.col
+            } else if next.col >= renderer.offset.col + renderer.viewport.width as usize {
+                usize::MAX
+            } else {
+                0
+            };
+            if distance != 0 {
+                let stop = formatter
+                    .next_char_pos()
+                    .saturating_add(distance)
+                    .min(decorations.next_anchor());
+                if formatter.skip_ascii_before(stop) != 0 {
+                    last_line_end = formatter.next_visual_pos().col;
+                    if let Some(indent) = formatter.rendered_indent() {
+                        last_line_indent_level = indent;
+                        is_in_indent_area = false;
+                    }
+                }
             }
         }
     }
@@ -395,27 +440,47 @@ impl<'a> TextRenderer<'a> {
             }
         }
 
+        if let Grapheme::Tab { width } = grapheme.raw {
+            let left = position.col.max(self.offset.col);
+            let right = (position.col + width).min(self.offset.col + self.viewport.width as usize);
+            if left < right {
+                let tab = if is_virtual {
+                    &self.virtual_tab
+                } else {
+                    &self.tab
+                };
+                let start = char_to_byte_idx(tab, left - position.col);
+                let end = char_to_byte_idx(tab, right - position.col);
+                // Tab markers and padding occupy separate cells, including when
+                // only part of the expansion is visible.
+                self.surface.set_tab(
+                    self.viewport.x + (left - self.offset.col) as u16,
+                    self.viewport.y + position.row as u16,
+                    &tab[start..end],
+                    style,
+                );
+            }
+            return width;
+        }
+
         let width = grapheme.width();
-        let mut is_tab = false;
+        let mut control_picture = [0; 3];
         let space = if is_virtual { " " } else { &self.space };
         let nbsp = if is_virtual { " " } else { &self.nbsp };
         let nnbsp = if is_virtual { " " } else { &self.nnbsp };
-        let tab = if is_virtual {
-            &self.virtual_tab
-        } else {
-            &self.tab
-        };
-        let grapheme = match grapheme.raw {
-            Grapheme::Tab { width } => {
-                is_tab = true;
-                let grapheme_tab_width = char_to_byte_idx(tab, width);
-                &tab[..grapheme_tab_width]
-            }
+        let grapheme: &str = match grapheme.raw {
+            Grapheme::Tab { .. } => unreachable!(),
             // TODO special rendering for other whitespaces?
             Grapheme::Other { ref g } if g == " " && !grapheme.source.is_eof() => space,
             Grapheme::Other { ref g } if g == "\u{00A0}" => nbsp,
             Grapheme::Other { ref g } if g == "\u{202F}" => nnbsp,
-            Grapheme::Other { ref g } => g,
+            Grapheme::Other { ref g } => match g.as_bytes() {
+                [0x7f] => "\u{2421}",
+                [byte] if byte.is_ascii_control() => char::from_u32(0x2400 + u32::from(*byte))
+                    .unwrap()
+                    .encode_utf8(&mut control_picture),
+                _ => g,
+            },
             Grapheme::Newline => &self.newline,
         };
 
@@ -424,16 +489,7 @@ impl<'a> TextRenderer<'a> {
         if in_bounds {
             let x = self.viewport.x + (position.col - self.offset.col) as u16;
             let y = self.viewport.y + position.row as u16;
-            if is_tab {
-                // A tab expands to `width` single-column cells; writing them
-                // individually keeps background styles (selection, cursorline)
-                // across the whole tab and avoids the redraw diff clipping
-                // `render-whitespace` pads. A single `set_grapheme` would pack
-                // them into one wide cell and leave the rest unstyled.
-                self.surface.set_tab(x, y, grapheme, style);
-            } else {
-                self.surface.set_grapheme(x, y, grapheme, width, style);
-            }
+            self.surface.set_grapheme(x, y, grapheme, width, style);
         } else if cut_off_start != 0 && cut_off_start < width {
             // partially on screen
             let rect = Rect::new(
@@ -674,6 +730,115 @@ mod test {
     }
 
     #[test]
+    fn ascii_controls_draw_printable_single_cell_symbols() {
+        use helix_core::unicode::width::UnicodeWidthChar;
+
+        let source = "a\x07b\x1bc\x7fd\r\nz";
+        let doc = document(Rope::from_str(source));
+        let surface = render(
+            &doc,
+            &TextFormat::default(),
+            &TextAnnotations::default(),
+            0,
+            Position::default(),
+            DecorationManager::default(),
+        );
+        for symbol in ('\u{2400}'..='\u{241f}').chain(['\u{2421}']) {
+            assert_eq!(symbol.width(), Some(1));
+        }
+        for (col, expected) in ["a", "␇", "b", "␛", "c", "␡", "d"].into_iter().enumerate() {
+            let cell = &surface[(col as u16, 0)];
+            assert_eq!(cell.symbol.as_str(), expected);
+            assert_eq!(cell.width(), 1);
+        }
+        assert_eq!(surface[(0, 1)].symbol.as_str(), "z");
+        assert_eq!(doc.text().slice(..), source);
+    }
+
+    #[test]
+    fn clipped_tabs_keep_visible_markers_and_selection_style() {
+        use helix_view::editor::WhitespaceRender;
+        use helix_view::graphics::Color;
+
+        let mut doc = document(Rope::from_str("\t"));
+        let mut config = (*doc.config.load()).clone();
+        config.whitespace.render = WhitespaceRender::Basic(WhitespaceRenderValue::All);
+        config.whitespace.characters.tab = '→';
+        config.whitespace.characters.tabpad = '·';
+        doc.config = Arc::new(ArcSwap::from_pointee(config));
+        let area = Rect::new(2, 0, 2, 1);
+        let theme = Theme::default();
+        let format = doc.text_format(area.width, Some(&theme));
+        let annotations = TextAnnotations::default();
+        let tab = DocumentFormatter::new_at_prev_checkpoint(
+            doc.text().slice(..),
+            &format,
+            &annotations,
+            0,
+        )
+        .next()
+        .unwrap();
+        assert!(tab.width() > 2);
+
+        for (left, expected) in [(0, ["→", "·"]), (tab.width() - 2, ["·", "·"])] {
+            let mut surface = Surface::empty(Rect::new(0, 0, 6, 1));
+            let mut renderer =
+                TextRenderer::new(&mut surface, &doc, &theme, Position::new(0, left), area);
+            assert_eq!(
+                renderer.draw_grapheme(
+                    &tab,
+                    GraphemeStyle {
+                        syntax_style: Style::default(),
+                        overlay_style: Style::default().bg(Color::Blue),
+                        reference_style: None,
+                    },
+                    false,
+                    &mut 0,
+                    &mut true,
+                    tab.visual_pos,
+                ),
+                tab.width()
+            );
+            for (col, expected) in (area.x..area.right()).zip(expected) {
+                assert_eq!(surface[(col, 0)].symbol.as_str(), expected);
+                assert_eq!(surface[(col, 0)].bg, Color::Blue);
+            }
+            assert_eq!(surface[(area.right(), 0)].symbol.as_str(), " ");
+            assert_eq!(surface[(area.x - 1, 0)].symbol.as_str(), " ");
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_uses_document_cell_on_first_visible_row() {
+        use crate::ui::text_decorations::Cursor;
+        use helix_view::editor::CursorCache;
+        use helix_view::View;
+
+        let mut doc = document(Rope::from_str("x\nab"));
+        // Use an empty view so the fallback lookup cannot mask a cache miss.
+        let view = View::new(doc.id(), Config::default().gutters);
+        doc.ensure_view_init(view.id);
+        let inline = [InlineAnnotation::new(2, "■")];
+        let mut annotations = TextAnnotations::default();
+        annotations.add_inline_annotations(&inline, None);
+        let cache = CursorCache::default();
+        let mut decorations = DecorationManager::default();
+        decorations.add_decoration(Cursor {
+            cache: &cache,
+            primary_cursor: 2,
+        });
+        render(
+            &doc,
+            &TextFormat::default(),
+            &annotations,
+            0,
+            Position::new(1, 1),
+            decorations,
+        );
+        assert_eq!(cache.get(&view, &doc), Some(Position::new(0, 0)));
+    }
+
+    #[test]
     fn color_swatches_and_padding_follow_selection_and_cursorline_backgrounds() {
         use helix_view::graphics::{Color, Modifier};
         let doc = document(Rope::from_str("color: #f00;\n"));
@@ -798,6 +963,115 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clipped_ascii_preserves_cells_decoration_anchors_and_line_widths() {
+        use std::cell::RefCell;
+
+        struct Record<'a> {
+            anchors: &'a [usize],
+            seen: &'a RefCell<Vec<(usize, Position)>>,
+            widths: &'a RefCell<Vec<usize>>,
+        }
+        impl crate::ui::text_decorations::Decoration for Record<'_> {
+            fn reset_pos(&mut self, pos: usize) -> usize {
+                self.anchors
+                    .iter()
+                    .copied()
+                    .find(|&i| i >= pos)
+                    .unwrap_or(usize::MAX)
+            }
+            fn decorate_grapheme(&mut self, _: &mut TextRenderer, g: &FormattedGrapheme) -> usize {
+                self.seen.borrow_mut().push((g.char_idx, g.visual_pos));
+                self.reset_pos(g.char_idx + 1)
+            }
+            fn render_virt_lines(
+                &mut self,
+                _: &mut TextRenderer,
+                _: LinePos,
+                offset: Position,
+            ) -> Position {
+                self.widths.borrow_mut().push(offset.col);
+                Position::default()
+            }
+        }
+        let source = format!(
+            "{}界{}\r\n{}\te\u{301}END",
+            " ".repeat(2499),
+            "x".repeat(1800),
+            " ".repeat(2498)
+        );
+        let doc = document(Rope::from_str(&source));
+        let text = doc.text().slice(..);
+        let anchors = [120, 2512, 4050, text.len_chars()];
+        let draw = |format: &TextFormat, annotations: &TextAnnotations, anchor| {
+            let seen = RefCell::new(Vec::new());
+            let widths = RefCell::new(Vec::new());
+            let mut decorations = DecorationManager::default();
+            decorations.add_decoration(Record {
+                anchors: &anchors,
+                seen: &seen,
+                widths: &widths,
+            });
+            let surface = render(
+                &doc,
+                format,
+                annotations,
+                anchor,
+                Position::new(0, 2500),
+                decorations,
+            );
+            (surface, seen.into_inner(), widths.into_inner())
+        };
+        let past_eof = [InlineAnnotation::new(text.len_chars() + 1, "unused")];
+        let mut ordinary = TextAnnotations::default();
+        ordinary.add_inline_annotations(&past_eof, None);
+        let expected = draw(&TextFormat::default(), &ordinary, 0);
+        assert_eq!(expected.1.iter().map(|e| e.0).collect::<Vec<_>>(), anchors);
+        let format = TextFormat {
+            checkpoint_cache: Some(Arc::new(FormatterCache::default())),
+            ..TextFormat::default()
+        };
+        let plain = TextAnnotations::default();
+        assert_eq!(draw(&format, &plain, 0), expected);
+        assert_eq!(draw(&format, &plain, 0), expected);
+        assert_eq!(draw(&format, &ordinary, 0), expected);
+        assert_eq!(draw(&format, &ordinary, 0), expected);
+        let virtual_break = [InlineAnnotation::new(2, "note\n")];
+        let mut annotated = TextAnnotations::default();
+        annotated.add_inline_annotations(&virtual_break, None);
+        let expected = draw(&TextFormat::default(), &annotated, 500);
+        assert_eq!(draw(&format, &annotated, 500), expected);
+        assert_eq!(draw(&format, &annotated, 500), expected);
+    }
+
+    #[test]
+    fn first_visible_virtual_row_uses_its_own_indent_guides() {
+        let prefix = "x".repeat(2200);
+        let doc = document(Rope::from_str(&format!("{prefix}                visible")));
+        let inline = [InlineAnnotation::new(prefix.len(), "\n")];
+        let mut annotations = TextAnnotations::default();
+        annotations.add_inline_annotations(&inline, None);
+        let format = TextFormat {
+            checkpoint_cache: Some(Arc::new(FormatterCache::default())),
+            ..TextFormat::default()
+        };
+        let draw = |format| {
+            render(
+                &doc,
+                format,
+                &annotations,
+                prefix.len() + 2,
+                Position::default(),
+                DecorationManager::default(),
+            )
+        };
+        let uncached = TextFormat::default();
+        let expected = draw(&uncached);
+        DocumentFormatter::new_at_prev_checkpoint(doc.text().slice(..), &format, &annotations, 0)
+            .for_each(drop);
+        assert_eq!(draw(&format), expected);
     }
 
     #[test]

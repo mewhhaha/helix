@@ -706,6 +706,8 @@ pub struct DocumentColorSwatches {
     pub color_swatches: Vec<InlineAnnotation>,
     pub colors: Vec<syntax::Highlight>,
     pub color_swatches_padding: Vec<InlineAnnotation>,
+    /// Source character ranges sorted by start and aligned with swatches, colors, and padding.
+    pub swatch_ranges: Vec<std::ops::Range<usize>>,
     /// Sorted, non-overlapping character ranges with LSP color backgrounds
     /// and contrasting foregrounds.
     pub color_ranges: Arc<Vec<(syntax::Highlight, std::ops::Range<usize>)>>,

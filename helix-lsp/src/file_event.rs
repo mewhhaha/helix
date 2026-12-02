@@ -10,8 +10,9 @@ use tokio::sync::mpsc;
 use crate::{lsp, Client, LanguageServerId};
 
 enum Event {
-    FileChanged {
+    File {
         path: PathBuf,
+        typ: lsp::FileChangeType,
     },
     Register {
         client_id: LanguageServerId,
@@ -34,18 +35,23 @@ struct ClientState {
     registered: HashMap<String, Watchers>,
 }
 
-struct Watchers {
+struct Globs {
     absolute: globset::GlobSet,
     relative: HashMap<PathBuf, globset::GlobSet>,
 }
 
+struct Watchers(HashMap<lsp::WatchKind, Globs>);
+
 impl Watchers {
     fn new(options: lsp::DidChangeWatchedFilesRegistrationOptions) -> Result<Self, globset::Error> {
-        let mut absolute = GlobSetBuilder::new();
-        let mut relative: HashMap<PathBuf, GlobSetBuilder> = HashMap::new();
+        let mut groups = HashMap::<_, (GlobSetBuilder, HashMap<PathBuf, GlobSetBuilder>)>::new();
         for watcher in options.watchers {
+            let kind = watcher.kind.unwrap_or_else(lsp::WatchKind::all);
+            let (absolute, relative) = groups
+                .entry(kind)
+                .or_insert_with(|| (GlobSetBuilder::new(), HashMap::new()));
             let (pattern, builder) = match watcher.glob_pattern {
-                lsp::GlobPattern::String(pattern) => (pattern, &mut absolute),
+                lsp::GlobPattern::String(pattern) => (pattern, absolute),
                 lsp::GlobPattern::Relative(pattern) => {
                     let uri = match pattern.base_uri {
                         lsp::OneOf::Left(folder) => folder.uri,
@@ -70,15 +76,38 @@ impl Watchers {
             }
         }
 
-        Ok(Self {
-            absolute: absolute.build()?,
-            relative: relative
-                .into_iter()
-                .map(|(base, builder)| Ok((base, builder.build()?)))
-                .collect::<Result<_, globset::Error>>()?,
-        })
+        let groups = groups
+            .into_iter()
+            .map(|(kind, (absolute, relative))| {
+                Ok((
+                    kind,
+                    Globs {
+                        absolute: absolute.build()?,
+                        relative: relative
+                            .into_iter()
+                            .map(|(base, builder)| Ok((base, builder.build()?)))
+                            .collect::<Result<_, globset::Error>>()?,
+                    },
+                ))
+            })
+            .collect::<Result<_, globset::Error>>()?;
+        Ok(Self(groups))
     }
 
+    fn is_match(&self, path: &Path, typ: lsp::FileChangeType) -> bool {
+        let kind = match typ {
+            lsp::FileChangeType::CREATED => lsp::WatchKind::Create,
+            lsp::FileChangeType::CHANGED => lsp::WatchKind::Change,
+            lsp::FileChangeType::DELETED => lsp::WatchKind::Delete,
+            _ => return false,
+        };
+        self.0
+            .iter()
+            .any(|(mask, globs)| mask.contains(kind) && globs.is_match(path))
+    }
+}
+
+impl Globs {
     fn is_match(&self, path: &Path) -> bool {
         self.absolute.is_match(path)
             || self.relative.iter().any(|(base, glob)| {
@@ -138,7 +167,19 @@ impl Handler {
     }
 
     pub fn file_changed(&self, path: PathBuf) {
-        let _ = self.tx.send(Event::FileChanged { path });
+        self.file_event(path, lsp::FileChangeType::CHANGED);
+    }
+
+    pub fn file_created(&self, path: PathBuf) {
+        self.file_event(path, lsp::FileChangeType::CREATED);
+    }
+
+    pub fn file_deleted(&self, path: PathBuf) {
+        self.file_event(path, lsp::FileChangeType::DELETED);
+    }
+
+    fn file_event(&self, path: PathBuf, typ: lsp::FileChangeType) {
+        let _ = self.tx.send(Event::File { path, typ });
     }
 
     pub fn remove_client(&self, client_id: LanguageServerId) {
@@ -149,14 +190,14 @@ impl Handler {
         let mut state: HashMap<LanguageServerId, ClientState> = HashMap::new();
         while let Some(event) = rx.recv().await {
             match event {
-                Event::FileChanged { path } => {
+                Event::File { path, typ } => {
                     log::debug!("Received file event for {:?}", &path);
 
                     state.retain(|id, client_state| {
                         if !client_state
                             .registered
                             .values()
-                            .any(|glob| glob.is_match(&path))
+                            .any(|glob| glob.is_match(&path, typ))
                         {
                             return true;
                         }
@@ -171,13 +212,7 @@ impl Handler {
                             "Sending didChangeWatchedFiles notification to client '{}'",
                             client.name()
                         );
-                        client.did_change_watched_files(vec![lsp::FileEvent {
-                            uri,
-                            // We currently always send the CHANGED state
-                            // since we don't actually have more context at
-                            // the moment.
-                            typ: lsp::FileChangeType::CHANGED,
-                        }]);
+                        client.did_change_watched_files(vec![lsp::FileEvent { uri, typ }]);
                         true
                     });
                 }
@@ -264,10 +299,13 @@ mod tests {
         };
         let watchers = watchers(vec![pattern.into()]);
 
-        assert!(watchers.is_match(&base.join("main.rs")));
-        assert!(!watchers.is_match(&base.join("nested/main.rs")));
-        assert!(!watchers.is_match(&base.with_extension("sibling").join("main.rs")));
-        assert!(!watchers.is_match(&base.join("main.toml")));
+        assert!(watchers.is_match(&base.join("main.rs"), lsp::FileChangeType::CHANGED));
+        assert!(!watchers.is_match(&base.join("nested/main.rs"), lsp::FileChangeType::CHANGED));
+        assert!(!watchers.is_match(
+            &base.with_extension("sibling").join("main.rs"),
+            lsp::FileChangeType::CHANGED
+        ));
+        assert!(!watchers.is_match(&base.join("main.toml"), lsp::FileChangeType::CHANGED));
     }
 
     #[test]
@@ -282,10 +320,19 @@ mod tests {
         };
         let watchers = watchers(vec![pattern.into(), "**/*.json".to_string().into()]);
 
-        assert!(watchers.is_match(&base.join("main.rs")));
-        assert!(watchers.is_match(&base.join("nested/Cargo.toml")));
-        assert!(watchers.is_match(&base.with_extension("other").join("config.json")));
-        assert!(!watchers.is_match(&base.with_extension("other").join("main.rs")));
+        assert!(watchers.is_match(&base.join("main.rs"), lsp::FileChangeType::CHANGED));
+        assert!(watchers.is_match(
+            &base.join("nested/Cargo.toml"),
+            lsp::FileChangeType::CHANGED
+        ));
+        assert!(watchers.is_match(
+            &base.with_extension("other").join("config.json"),
+            lsp::FileChangeType::CHANGED
+        ));
+        assert!(!watchers.is_match(
+            &base.with_extension("other").join("main.rs"),
+            lsp::FileChangeType::CHANGED
+        ));
     }
 
     #[test]
@@ -296,6 +343,75 @@ mod tests {
         };
         let watchers = watchers(vec![pattern.into()]);
 
-        assert!(!watchers.is_match(&std::env::temp_dir().join("main.rs")));
+        assert!(!watchers.is_match(
+            &std::env::temp_dir().join("main.rs"),
+            lsp::FileChangeType::CHANGED
+        ));
+    }
+
+    #[test]
+    fn registration_masks_apply_per_pattern() {
+        let base = std::env::temp_dir();
+        use lsp::{FileChangeType as T, WatchKind as K};
+        let patterns = [
+            ("create", Some(K::Create)),
+            ("change", Some(K::Change)),
+            ("delete", Some(K::Delete)),
+            ("all", None),
+        ];
+        for (name, kind) in patterns {
+            let watchers = Watchers::new(lsp::DidChangeWatchedFilesRegistrationOptions {
+                watchers: vec![
+                    lsp::FileSystemWatcher {
+                        glob_pattern: format!("**/{name}").into(),
+                        kind,
+                    },
+                    lsp::FileSystemWatcher {
+                        glob_pattern: lsp::RelativePattern {
+                            base_uri: lsp::OneOf::Right(
+                                lsp::Url::from_directory_path(&base).unwrap(),
+                            ),
+                            pattern: "relative".into(),
+                        }
+                        .into(),
+                        kind: Some(K::Create | K::Delete),
+                    },
+                ],
+            })
+            .unwrap();
+            for (typ, flag) in [
+                (T::CREATED, K::Create),
+                (T::CHANGED, K::Change),
+                (T::DELETED, K::Delete),
+            ] {
+                assert_eq!(
+                    watchers.is_match(&base.join(name), typ),
+                    kind.is_none_or(|k| k.contains(flag))
+                );
+                assert_eq!(
+                    watchers.is_match(&base.join("relative"), typ),
+                    flag != K::Change
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn handler_preserves_each_file_operation() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handler = Handler { tx };
+        let path = PathBuf::from("a.rs");
+        handler.file_created(path.clone());
+        handler.file_changed(path.clone());
+        handler.file_deleted(path.clone());
+        for expected in [
+            lsp::FileChangeType::CREATED,
+            lsp::FileChangeType::CHANGED,
+            lsp::FileChangeType::DELETED,
+        ] {
+            assert!(
+                matches!(rx.try_recv(), Ok(Event::File {path: actual, typ}) if actual == path && typ == expected)
+            );
+        }
     }
 }

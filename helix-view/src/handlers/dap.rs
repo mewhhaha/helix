@@ -7,7 +7,6 @@ use helix_core::Selection;
 use helix_dap::{
     self as dap, registry::DebugAdapterId, ConnectionType, Payload, Request, ThreadId,
 };
-use helix_lsp::block_on;
 use log::{error, warn};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -53,6 +52,19 @@ pub fn select_thread_id(editor: &mut Editor, thread_id: ThreadId, force: bool) {
 }
 
 pub(crate) enum PreparedDap {
+    Breakpoints {
+        id: DebugAdapterId,
+        path: PathBuf,
+        revision: u64,
+        guard: dap::RequestGuard,
+        requested: Vec<dap::SourceBreakpoint>,
+        response: dap::Result<Option<Vec<dap::Breakpoint>>>,
+    },
+    Configured {
+        id: DebugAdapterId,
+        guard: dap::RequestGuard,
+        result: dap::Result<()>,
+    },
     Stack {
         id: DebugAdapterId,
         thread: ThreadId,
@@ -98,11 +110,7 @@ pub fn jump_to_stack_frame(editor: &mut Editor, frame: &helix_dap::StackFrame) {
     align_view(doc, view, Align::Center);
 }
 
-pub fn breakpoints_changed(
-    debugger: &mut dap::Client,
-    path: PathBuf,
-    breakpoints: &mut [Breakpoint],
-) -> Result<(), anyhow::Error> {
+fn validate_breakpoints(debugger: &dap::Client, breakpoints: &[Breakpoint]) -> anyhow::Result<()> {
     if let Some(caps) = debugger.caps.as_ref() {
         if breakpoints.iter().any(|b| b.condition.is_some())
             && !caps.supports_conditional_breakpoints.unwrap_or_default()
@@ -122,36 +130,17 @@ pub fn breakpoints_changed(
             bail!("Can't edit breakpoint: debugger does not support logpoints")
         }
     }
-    let source_breakpoints = breakpoints
-        .iter()
-        .map(|breakpoint| helix_dap::SourceBreakpoint {
-            line: breakpoint.line + 1, // convert from 0-indexing to 1-indexing (TODO: could set debugger to 0-indexing on init)
-            column: breakpoint.column,
-            condition: breakpoint.condition.clone(),
-            hit_condition: breakpoint.hit_condition.clone(),
-            log_message: breakpoint.log_message.clone(),
-        })
-        .collect::<Vec<_>>();
-
-    let request = debugger.set_breakpoints(path, source_breakpoints);
-    match block_on(request) {
-        Ok(Some(dap_breakpoints)) => {
-            for (breakpoint, dap_breakpoint) in breakpoints.iter_mut().zip(dap_breakpoints) {
-                breakpoint.id = dap_breakpoint.id;
-                breakpoint.verified = dap_breakpoint.verified;
-                breakpoint.message = dap_breakpoint.message;
-                // TODO: handle breakpoint.message
-                // TODO: verify source matches
-                breakpoint.line = dap_breakpoint.line.unwrap_or(0).saturating_sub(1); // convert to 0-indexing
-                                                                                      // TODO: no unwrap
-                breakpoint.column = dap_breakpoint.column;
-                // TODO: verify end_linef/col instruction reference, offset
-            }
-        }
-        Err(e) => anyhow::bail!("Failed to set breakpoints: {}", e),
-        _ => {}
-    };
     Ok(())
+}
+
+fn source_breakpoint(breakpoint: &Breakpoint) -> dap::SourceBreakpoint {
+    dap::SourceBreakpoint {
+        line: breakpoint.line + 1,
+        column: breakpoint.column,
+        condition: breakpoint.condition.clone(),
+        hit_condition: breakpoint.hit_condition.clone(),
+        log_message: breakpoint.log_message.clone(),
+    }
 }
 
 fn run_in_terminal(
@@ -175,6 +164,72 @@ fn run_in_terminal(
 }
 
 impl Editor {
+    pub fn sync_breakpoints(&mut self, id: DebugAdapterId, path: PathBuf) -> anyhow::Result<()> {
+        let Some(debugger) = self.debug_adapters.get_client_mut(id) else {
+            return Ok(());
+        };
+        let breakpoints = self
+            .breakpoints
+            .get(&path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        validate_breakpoints(debugger, breakpoints)?;
+        let requested = breakpoints.iter().map(source_breakpoint).collect();
+        if let Some((revision, requested)) = debugger.queue_breakpoints(path.clone(), requested) {
+            self.send_breakpoints(id, path, revision, requested);
+        }
+        Ok(())
+    }
+
+    fn send_breakpoints(
+        &mut self,
+        id: DebugAdapterId,
+        path: PathBuf,
+        revision: u64,
+        requested: Vec<dap::SourceBreakpoint>,
+    ) {
+        let debugger = self
+            .debug_adapters
+            .get_client(id)
+            .expect("breakpoint sync has a live adapter");
+        let guard = debugger.session_guard();
+        let request = debugger.set_breakpoints(path.clone(), requested.clone());
+        self.dap_tasks.push(tokio::spawn(async move {
+            let response = tokio::select! {
+                biased;
+                _ = guard.canceled() => return None,
+                result = request => result,
+            };
+            Some(PreparedDap::Breakpoints {
+                id,
+                path,
+                revision,
+                guard,
+                requested,
+                response,
+            })
+        }));
+    }
+
+    fn finish_breakpoint_configuration(&mut self, id: DebugAdapterId) {
+        let Some(debugger) = self.debug_adapters.get_client_mut(id) else {
+            return;
+        };
+        if !debugger.take_ready_configuration() {
+            return;
+        }
+        let guard = debugger.session_guard();
+        let request = debugger.configuration_done();
+        self.dap_tasks.push(tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = guard.canceled() => return None,
+                result = request => result,
+            };
+            Some(PreparedDap::Configured { id, guard, result })
+        }));
+    }
+
     fn request_stack_trace(&mut self, id: DebugAdapterId, thread: ThreadId) {
         let Some(debugger) = self.debug_adapters.get_client_mut(id) else {
             return;
@@ -196,6 +251,66 @@ impl Editor {
 
     pub(crate) fn apply_prepared_dap(&mut self, prepared: PreparedDap) -> bool {
         match prepared {
+            PreparedDap::Breakpoints {
+                id,
+                path,
+                revision,
+                guard,
+                requested,
+                response,
+            } => {
+                if !guard.is_current() {
+                    return false;
+                }
+                let Some(debugger) = self.debug_adapters.get_client_mut(id) else {
+                    return false;
+                };
+                if let Some((next_revision, next)) =
+                    debugger.finish_breakpoint_sync(&path, revision)
+                {
+                    self.send_breakpoints(id, path, next_revision, next);
+                } else if self
+                    .debug_adapters
+                    .get_active_client()
+                    .is_some_and(|active| active.id() == id)
+                {
+                    match response {
+                        Ok(Some(ack)) => {
+                            if let Some(points) = self.breakpoints.get_mut(&path) {
+                                // Adapter events or edits in another session can also change the list.
+                                if points.iter().map(source_breakpoint).eq(requested) {
+                                    for (point, ack) in points.iter_mut().zip(ack) {
+                                        point.id = ack.id;
+                                        point.verified = ack.verified;
+                                        point.message = ack.message;
+                                        if let Some(line) = ack.line {
+                                            point.line = line.saturating_sub(1);
+                                        }
+                                        point.column = ack.column;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(err) => self.set_error(format!("Failed to set breakpoints: {err}")),
+                    }
+                }
+                self.finish_breakpoint_configuration(id);
+            }
+            PreparedDap::Configured { id, guard, result } => {
+                if !guard.is_current()
+                    || self
+                        .debug_adapters
+                        .get_active_client()
+                        .is_none_or(|active| active.id() != id)
+                {
+                    return false;
+                }
+                match result {
+                    Ok(()) => self.set_status("Debugged application started"),
+                    Err(err) => self.set_error(format!("Debugger configuration failed: {err}")),
+                }
+            }
             PreparedDap::Stack {
                 id,
                 thread,
@@ -528,19 +643,19 @@ impl Editor {
                             None => return false,
                         };
 
-                        // send existing breakpoints
-                        for (path, breakpoints) in &mut self.breakpoints {
-                            // TODO: call futures in parallel, await all
-                            let _ = breakpoints_changed(debugger, path.clone(), breakpoints);
+                        debugger.begin_breakpoint_configuration();
+                        let paths: Vec<_> = self
+                            .breakpoints
+                            .iter()
+                            .filter(|(_, points)| !points.is_empty())
+                            .map(|(path, _)| path.clone())
+                            .collect();
+                        for path in paths {
+                            if let Err(err) = self.sync_breakpoints(id, path) {
+                                self.set_error(err.to_string());
+                            }
                         }
-                        // TODO: fetch breakpoints (in case we're attaching)
-
-                        if let Err(err) = debugger.configuration_done().await {
-                            self.set_error(format!("Debugger configuration failed: {}", err));
-                        } else {
-                            self.set_status("Debugged application started");
-                        }
-
+                        self.finish_breakpoint_configuration(id);
                         self.debug_adapters.set_active_client(id);
                     }
                     Event::Terminated(terminated) => {

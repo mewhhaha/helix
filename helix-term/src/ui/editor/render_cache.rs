@@ -78,6 +78,15 @@ impl RenderKey {
         let editor_config = editor.config();
         let document_config = doc.config.load();
         let mut cache = component.render_cache.borrow_mut();
+        // Both guards keep their snapshots alive during the comparison.
+        // Documents using the editor config can share its interned value.
+        let shared_config = std::ptr::eq(&*editor_config, &*document_config);
+        let editor_config = cache.config(&editor_config);
+        let document_config = if shared_config {
+            Arc::clone(&editor_config)
+        } else {
+            cache.config(&document_config)
+        };
         Some(Self {
             document: doc.id(),
             version: doc.version(),
@@ -90,8 +99,8 @@ impl RenderKey {
             graphics_cursor: component.graphics_cursor,
             mode: editor.mode(),
             theme: editor.theme.cache_key(),
-            editor_config: Identity(cache.config(&editor_config)),
-            document_config: Identity(cache.config(&document_config)),
+            editor_config: Identity(editor_config),
+            document_config: Identity(document_config),
             language: doc.language.clone().map(Identity),
             loader: Identity(Arc::clone(&editor.syn_loader.load())),
             scopes: Identity(Arc::clone(&editor.syn_loader.load().scopes())),

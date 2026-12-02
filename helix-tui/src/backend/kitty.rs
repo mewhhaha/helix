@@ -23,6 +23,7 @@ pub(super) struct Encoder {
     compression: Compression,
     compressor: Option<zlib_rs::Deflate>,
     compressed: Vec<u8>,
+    root: Vec<u8>,
 }
 
 impl std::fmt::Debug for Encoder {
@@ -79,7 +80,9 @@ impl Encoder {
         // Only the root needs padding to the full canvas. Other frames use a
         // fresh transparent canvas with a small replacement rectangle.
         let first = &animation.frames[0];
-        let mut root = vec![0; animation.width as usize * animation.height as usize * 4];
+        let mut root = std::mem::take(&mut self.root);
+        root.clear();
+        root.resize(animation.width as usize * animation.height as usize * 4, 0);
         for (y, row) in first
             .rgba
             .chunks_exact(first.width as usize * 4)
@@ -88,13 +91,15 @@ impl Encoder {
             let offset = ((first.y as usize + y) * animation.width as usize + first.x as usize) * 4;
             root[offset..offset + row.len()].copy_from_slice(row);
         }
-        self.write_rgba(writer, &root, false, |writer, compression, more| {
+        let result = self.write_rgba(writer, &root, false, |writer, compression, more| {
             write!(
                 writer,
                 "\x1b_Ga=t,t=d,f=32{compression},i={image_id},s={},v={},N=1,q=2,m={more};",
                 animation.width, animation.height
             )
-        })?;
+        });
+        self.root = root;
+        result?;
         // Root frames are gapless until explicitly assigned a duration.
         write!(
             writer,

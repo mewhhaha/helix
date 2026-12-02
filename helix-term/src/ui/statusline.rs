@@ -58,8 +58,6 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
 
     surface.set_style(viewport.with_height(1), base_style);
 
-    // Left side of the status line.
-
     let config = context.editor.config();
 
     for element_id in &config.statusline.left {
@@ -69,33 +67,12 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
         });
     }
 
-    surface.set_spans(
-        viewport.x,
-        viewport.y,
-        &context.parts.left,
-        context.parts.left.width() as u16,
-    );
-
-    // Right side of the status line.
-
     for element_id in &config.statusline.right {
         let render = get_render_function(*element_id);
         (render)(context, |context, span| {
             append(&mut context.parts.right, span, base_style)
         })
     }
-
-    surface.set_spans(
-        viewport.x
-            + viewport
-                .width
-                .saturating_sub(context.parts.right.width() as u16),
-        viewport.y,
-        &context.parts.right,
-        context.parts.right.width() as u16,
-    );
-
-    // Center of the status line.
 
     for element_id in &config.statusline.center {
         let render = get_render_function(*element_id);
@@ -104,17 +81,33 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
         })
     }
 
-    // Width of the empty space between the left and center area and between the center and right area.
-    let spacing = 1u16;
+    render_parts(&context.parts, viewport, surface);
+}
 
-    let edge_width = context.parts.left.width().max(context.parts.right.width()) as u16;
-    let center_max_width = viewport.width.saturating_sub(2 * edge_width + 2 * spacing);
-    let center_width = center_max_width.min(context.parts.center.width() as u16);
+fn render_parts(parts: &RenderBuffer<'_>, viewport: Rect, surface: &mut Surface) {
+    // Keep the right side's priority when both sides cannot fit.
+    let right_width = parts.right.width().min(usize::from(viewport.width)) as u16;
+    let left_width = parts
+        .left
+        .width()
+        .min(usize::from(viewport.width - right_width)) as u16;
+    surface.set_spans(viewport.x, viewport.y, &parts.left, left_width);
+    surface.set_spans(
+        viewport.right() - right_width,
+        viewport.y,
+        &parts.right,
+        right_width,
+    );
 
+    // Leave one column between the centered content and each occupied side.
+    let edge_width = usize::from(left_width.max(right_width));
+    let center_width = usize::from(viewport.width)
+        .saturating_sub(2 * edge_width + 2)
+        .min(parts.center.width()) as u16;
     surface.set_spans(
         viewport.x + viewport.width / 2 - center_width / 2,
         viewport.y,
-        &context.parts.center,
+        &parts.center,
         center_width,
     );
 }
@@ -560,5 +553,43 @@ where
 {
     if context.focused && context.doc.code_action_hints(context.view.id) {
         write(context, " ⋮ ".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_statusline_filename_stays_inside_its_split() {
+        let left = Rect::new(0, 0, 5, 1);
+        let right = Rect::new(6, 0, 5, 1);
+        let mut surface = Surface::empty(Rect::new(0, 0, 11, 1));
+        surface[(5, 0)].set_symbol("│");
+        render_parts(
+            &RenderBuffer {
+                right: "OK".into(),
+                ..Default::default()
+            },
+            right,
+            &mut surface,
+        );
+        render_parts(
+            &RenderBuffer {
+                left: "界面界面界面.rs".into(),
+                center: "center".into(),
+                right: "R".into(),
+            },
+            left,
+            &mut surface,
+        );
+
+        assert_eq!(surface[(0, 0)].symbol.as_str(), "界");
+        assert_eq!(surface[(2, 0)].symbol.as_str(), "面");
+        assert_eq!(surface[(4, 0)].symbol.as_str(), "R");
+        assert_eq!(surface[(5, 0)].symbol.as_str(), "│");
+        assert_eq!(surface[(6, 0)].symbol.as_str(), " ");
+        assert_eq!(surface[(9, 0)].symbol.as_str(), "O");
+        assert_eq!(surface[(10, 0)].symbol.as_str(), "K");
     }
 }

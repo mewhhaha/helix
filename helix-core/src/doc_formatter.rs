@@ -615,15 +615,17 @@ impl<'t> DocumentFormatter<'t> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         format.soft_wrap.hash(&mut hasher);
         format.tab_width.hash(&mut hasher);
-        format.max_wrap.hash(&mut hasher);
-        format.max_indent_retain.hash(&mut hasher);
-        format.wrap_indicator.hash(&mut hasher);
-        format
-            .wrap_indicator_highlight
-            .map(|highlight| highlight.get())
-            .hash(&mut hasher);
-        format.viewport_width.hash(&mut hasher);
-        format.soft_wrap_at_text_width.hash(&mut hasher);
+        if format.soft_wrap {
+            format.max_wrap.hash(&mut hasher);
+            format.max_indent_retain.hash(&mut hasher);
+            format.wrap_indicator.hash(&mut hasher);
+            format
+                .wrap_indicator_highlight
+                .map(|highlight| highlight.get())
+                .hash(&mut hasher);
+            format.viewport_width.hash(&mut hasher);
+            format.soft_wrap_at_text_width.hash(&mut hasher);
+        }
         annotations.layout_key().hash(&mut hasher);
         CacheKey {
             source: text.into(),
@@ -724,6 +726,40 @@ impl<'t> DocumentFormatter<'t> {
 
     pub fn rendered_indent(&self) -> Option<usize> {
         self.rendered_indent
+    }
+
+    /// Consume a run of printable ASCII up to the character position `pos`.
+    /// Returns the number of cells skipped. Stops at layout checkpoints and
+    /// leaves non-ASCII graphemes and annotated or wrapped text to `next()`.
+    pub fn skip_ascii_before(&mut self, pos: usize) -> usize {
+        if self.text_fmt.soft_wrap || !self.annotations.is_empty() {
+            return 0;
+        }
+        debug_assert!(self.peeked_grapheme.is_none() && self.inline_annotation_graphemes.is_none());
+        let stop = if self.text_fmt.checkpoint_cache.is_some() {
+            pos.min(self.next_checkpoint)
+        } else {
+            pos
+        };
+        let run = self
+            .graphemes
+            .take_ascii_run(stop.saturating_sub(self.char_pos));
+        if run.is_empty() {
+            return 0;
+        }
+        if self.rendered_indent.is_none() {
+            self.rendered_indent = run
+                .iter()
+                .position(|&b| b != b' ')
+                .map(|i| self.visual_pos.col + i);
+        }
+        self.char_pos += run.len();
+        self.visual_pos.col += run.len();
+        self.previous_doc = (self.char_pos - 1, self.visual_pos.row);
+        if self.text_fmt.checkpoint_cache.is_some() && self.char_pos >= self.next_checkpoint {
+            self.record_checkpoint(false, self.visual_pos.col);
+        }
+        run.len()
     }
 
     /// Cached physical-line endpoint, used to avoid traversing an invisible tail.

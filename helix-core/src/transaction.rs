@@ -433,23 +433,26 @@ impl ChangeSet {
         let mut old_pos = 0;
         let mut new_pos = 0;
         let mut inserted_idx = 0;
-        let mut iter = self.changes.iter().enumerate().peekable();
+        let mut idx = 0;
 
         'outer: loop {
             macro_rules! map {
-                ($map: expr, $i: expr) => {
+                ($map: expr) => {
                     loop {
                         let Some((pos, assoc)) = positions.peek_mut() else {
                             return;
                         };
-                        if **pos < old_pos {
-                            // Positions are not sorted, revert to the last Operation that
-                            // contains this position and continue iterating from there.
-                            // We can unwrap here since `pos` can not be negative
-                            // (unsigned integer) and iterating backwards to the start
-                            // should always move us back to the start
-                            for (i, change) in self.changes[..$i].iter().enumerate().rev() {
-                                match change {
+                        if **pos < old_pos
+                            || (**pos == old_pos
+                                && idx > 0
+                                && matches!(self.changes[idx - 1], Insert(_)))
+                        {
+                            // Rewind to the operation containing this endpoint.
+                            // A preceding insert at the same old position must
+                            // be replayed for its affinity or replacement rules.
+                            loop {
+                                idx -= 1;
+                                match &self.changes[idx] {
                                     Retain(i) => {
                                         old_pos -= i;
                                         new_pos -= i;
@@ -462,11 +465,12 @@ impl ChangeSet {
                                         new_pos -= self.inserted_chars[inserted_idx];
                                     }
                                 }
-                                if old_pos <= **pos {
-                                    iter = self.changes[i..].iter().enumerate().peekable();
+                                if old_pos <= **pos
+                                    && (idx == 0 || !matches!(self.changes[idx - 1], Insert(_)))
+                                {
+                                    break;
                                 }
                             }
-                            debug_assert!(old_pos <= **pos, "Reverse Iter across changeset works");
                             continue 'outer;
                         }
                         #[allow(clippy::redundant_closure_call)]
@@ -479,11 +483,8 @@ impl ChangeSet {
                 };
             }
 
-            let Some((i, change)) = iter.next() else {
-                map!(
-                    |pos, _| (old_pos == pos).then_some(new_pos),
-                    self.changes.len()
-                );
+            let Some(change) = self.changes.get(idx) else {
+                map!(|pos, _| (old_pos == pos).then_some(new_pos));
                 break;
             };
 
@@ -495,15 +496,12 @@ impl ChangeSet {
 
             match change {
                 Retain(_) => {
-                    map!(
-                        |pos, _| (old_end > pos).then_some(new_pos + (pos - old_pos)),
-                        i
-                    );
+                    map!(|pos, _| (old_end > pos).then_some(new_pos + (pos - old_pos)));
                     new_pos += len;
                 }
                 Delete(_) => {
                     // in range
-                    map!(|pos, _| (old_end > pos).then_some(new_pos), i);
+                    map!(|pos, _| (old_end > pos).then_some(new_pos));
                 }
                 Insert(s) => {
                     let chars = self.inserted_chars[inserted_idx];
@@ -512,49 +510,37 @@ impl ChangeSet {
                     let mut after_word = None;
                     let mut before_word = None;
                     // a subsequent delete means a replace, consume it
-                    if let Some((_, Delete(len))) = iter.peek() {
-                        iter.next();
-
+                    if let Some(Delete(len)) = self.changes.get(idx + 1) {
                         old_end = old_pos + len;
                         // in range of replaced text
-                        map!(
-                            |pos, assoc: Assoc| (old_end > pos).then(|| {
-                                // at point or tracking before
-                                if pos == old_pos && assoc.stay_at_gaps() {
-                                    new_pos
+                        map!(|pos, assoc: Assoc| (old_end > pos).then(|| {
+                            // at point or tracking before
+                            if pos == old_pos && assoc.stay_at_gaps() {
+                                new_pos
+                            } else {
+                                let ins = assoc.insert_offset(
+                                    s,
+                                    chars,
+                                    &mut after_word,
+                                    &mut before_word,
+                                );
+                                // if the deleted and inserted text have the exact same size
+                                // keep the relative offset into the new text
+                                if *len == ins && assoc.sticky() {
+                                    new_pos + (pos - old_pos)
                                 } else {
-                                    let ins = assoc.insert_offset(
-                                        s,
-                                        chars,
-                                        &mut after_word,
-                                        &mut before_word,
-                                    );
-                                    // if the deleted and inserted text have the exact same size
-                                    // keep the relative offset into the new text
-                                    if *len == ins && assoc.sticky() {
-                                        new_pos + (pos - old_pos)
-                                    } else {
-                                        new_pos + ins
-                                    }
+                                    new_pos + ins
                                 }
-                            }),
-                            i
-                        );
+                            }
+                        }));
+                        idx += 1;
                     } else {
                         // at insert point
-                        map!(
-                            |pos, assoc: Assoc| (old_pos == pos).then(|| {
-                                // return position before inserted text
-                                new_pos
-                                    + assoc.insert_offset(
-                                        s,
-                                        chars,
-                                        &mut after_word,
-                                        &mut before_word,
-                                    )
-                            }),
-                            i
-                        );
+                        map!(|pos, assoc: Assoc| (old_pos == pos).then(|| {
+                            // return position before inserted text
+                            new_pos
+                                + assoc.insert_offset(s, chars, &mut after_word, &mut before_word)
+                        }));
                     }
 
                     new_pos += chars;
@@ -562,6 +548,7 @@ impl ChangeSet {
                 }
             }
             old_pos = old_end;
+            idx += 1;
         }
         let out_of_bounds: Vec<_> = positions.collect();
 
@@ -990,6 +977,53 @@ impl Iterator for ChangeIterator<'_> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn unsorted_diagnostic_endpoints_match_independent_mapping_across_dense_edits() {
+        let doc = Rope::from_str(&"abcd".repeat(128));
+        let changes = ChangeSet::from_changes(
+            &doc,
+            (0..128).map(|i| {
+                let start = 4 * i;
+                match i % 4 {
+                    0 => (start, start + 3, Some("é x".into())),
+                    1 => (start, start, Some("in sert".into())),
+                    2 => (start, start + 2, None),
+                    _ => (start, start + 2, Some("🙂".into())),
+                }
+            }),
+        );
+        let mut endpoints = vec![doc.len_chars()];
+        for start in (0..doc.len_chars()).step_by(4) {
+            // A sequence of overlapping ranges, with backwards jumps onto
+            // insertion boundaries and into the middle of replacements.
+            endpoints.extend([
+                start,
+                (start + 13).min(doc.len_chars()),
+                start + 1,
+                start + 3,
+                start,
+            ]);
+        }
+        endpoints.extend([doc.len_chars(), 0, 0]);
+
+        for assoc in [
+            Assoc::Before,
+            Assoc::After,
+            Assoc::BeforeSticky,
+            Assoc::AfterSticky,
+            Assoc::BeforeWord,
+            Assoc::AfterWord,
+        ] {
+            let expected: Vec<_> = endpoints
+                .iter()
+                .map(|&pos| changes.map_pos(pos, assoc))
+                .collect();
+            let mut mapped = endpoints.clone();
+            changes.update_positions(mapped.iter_mut().map(|pos| (pos, assoc)));
+            assert_eq!(mapped, expected, "{assoc:?}");
+        }
+    }
     use crate::history::State;
 
     fn assert_insert_lengths(changes: &ChangeSet) {

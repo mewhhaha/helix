@@ -1885,7 +1885,8 @@ impl Editor {
             }
         }
 
-        if old_path.exists() || old_path.is_symlink() {
+        let moved_on_disk = old_path.exists() || old_path.is_symlink();
+        if moved_on_disk {
             if overwrite {
                 fs::rename(old_path, &new_path)?;
             } else {
@@ -1916,12 +1917,14 @@ impl Editor {
             }
             ls.did_rename(old_path, &new_path, is_dir);
         }
-        self.language_servers
-            .file_event_handler
-            .file_changed(old_path.to_owned());
-        self.language_servers
-            .file_event_handler
-            .file_changed(new_path);
+        if moved_on_disk {
+            self.language_servers
+                .file_event_handler
+                .file_deleted(old_path.to_owned());
+            self.language_servers
+                .file_event_handler
+                .file_created(new_path);
+        }
         Ok(())
     }
 
@@ -1954,6 +1957,7 @@ impl Editor {
                 fs::create_dir_all(dir)?;
             }
         }
+        let existed = overwrite && path.try_exists()?;
         if is_dir {
             fs::create_dir(&path)?;
         } else {
@@ -1971,7 +1975,11 @@ impl Editor {
             }
             ls.did_create(&path, is_dir);
         }
-        self.language_servers.file_event_handler.file_changed(path);
+        if existed {
+            self.language_servers.file_event_handler.file_changed(path);
+        } else {
+            self.language_servers.file_event_handler.file_created(path);
+        }
         Ok(())
     }
 
@@ -2016,7 +2024,7 @@ impl Editor {
             }
             ls.did_delete(&path, is_dir);
         }
-        self.language_servers.file_event_handler.file_changed(path);
+        self.language_servers.file_event_handler.file_deleted(path);
         Ok(())
     }
 
@@ -2569,15 +2577,30 @@ impl Editor {
 
         let path = path.map(|path| path.into());
         let doc = doc_mut!(self, &doc_id);
+        let destination = path
+            .as_ref()
+            .map(canonicalize)
+            .or_else(|| doc.path().map(Path::to_path_buf));
         let doc_save_future = doc.save(path, force)?;
 
         // When a file is written to, notify the file event handler.
         // Note: This can be removed once proper file watching is implemented.
         let handler = self.language_servers.file_event_handler.clone();
         let future = async move {
+            // Check when the queued save starts, after earlier writes to this document.
+            let new_file = match destination {
+                Some(path) => {
+                    matches!(tokio::fs::symlink_metadata(path).await, Err(err) if err.kind() == io::ErrorKind::NotFound)
+                }
+                None => false,
+            };
             let res = doc_save_future.await;
             if let Ok(event) = &res {
-                handler.file_changed(event.path.clone());
+                if new_file {
+                    handler.file_created(event.path.clone());
+                } else {
+                    handler.file_changed(event.path.clone());
+                }
             }
             res
         };

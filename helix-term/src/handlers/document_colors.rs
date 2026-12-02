@@ -11,7 +11,7 @@ use helix_core::{
     syntax::config::LanguageServerFeature, text_annotations::InlineAnnotation, Assoc, ChangeSet,
     Rope,
 };
-use helix_event::{cancelable_future, register_hook, TaskHandle};
+use helix_event::{cancelable_future, register_hook, spawn_cpu, TaskHandle};
 use helix_lsp::{lsp, OffsetEncoding};
 use helix_view::{
     document::DocumentColorSwatches,
@@ -20,12 +20,13 @@ use helix_view::{
         ConfigDidChange, DocumentDidChange, DocumentDidOpen, LanguageServerExited,
         LanguageServerInitialized,
     },
+    graphics::Color,
     handlers::{lsp::DocumentColorsEvent, Handlers},
     Document, DocumentId, Editor, Theme,
 };
 use tokio::time::Instant;
 
-use crate::job;
+use crate::{job, ui::color::composite_rgba};
 
 #[derive(Default)]
 pub(super) struct DocumentColorsHandler {
@@ -33,6 +34,7 @@ pub(super) struct DocumentColorsHandler {
 }
 
 const DOCUMENT_CHANGE_DEBOUNCE: Duration = Duration::from_millis(250);
+const CPU_COLOR_ANNOTATION_THRESHOLD: usize = 128;
 
 struct DocumentColor {
     range: Range<usize>,
@@ -84,6 +86,11 @@ fn request_document_colors(editor: &mut Editor, doc_id: DocumentId) {
         return;
     }
 
+    let background = editor
+        .theme
+        .get("ui.background")
+        .bg
+        .or_else(|| editor.theme.get("ui.text").bg);
     let Some(doc) = editor.document_mut(doc_id) else {
         return;
     };
@@ -130,12 +137,35 @@ fn request_document_colors(editor: &mut Editor, doc_id: DocumentId) {
                 None => return,
             }
         }
+
+        if cancel.is_canceled() {
+            return;
+        }
+        let large_response = all_colors.len() >= CPU_COLOR_ANNOTATION_THRESHOLD;
+        let prepare_cancel = cancel.clone();
+        let prepare = move || {
+            if prepare_cancel.is_canceled() {
+                return None;
+            }
+            color_annotations(all_colors, background)
+        };
+        let annotations = if large_response {
+            let Some(annotations) = cancelable_future(spawn_cpu(prepare), &cancel).await else {
+                return;
+            };
+            annotations
+        } else {
+            prepare()
+        };
+        if cancel.is_canceled() {
+            return;
+        }
         job::dispatch(move |editor, _| {
             if !document_colors_enabled(&editor.config().lsp) {
                 return;
             }
             if let Some(doc) = editor.document_mut(doc_id) {
-                attach_document_colors(doc, version, &path, &cancel, all_colors);
+                attach_document_colors(doc, version, &path, &cancel, annotations);
             }
         })
         .await;
@@ -186,7 +216,7 @@ fn attach_document_colors(
     version: i32,
     path: &Path,
     cancel: &TaskHandle,
-    doc_colors: Vec<DocumentColor>,
+    annotations: Option<DocumentColorSwatches>,
 ) {
     // Cancellation must be checked in the dispatched callback too: an edit or
     // another request may have happened after the response was queued.
@@ -194,10 +224,13 @@ fn attach_document_colors(
         return;
     }
 
-    doc.color_swatches = color_annotations(doc_colors);
+    doc.color_swatches = annotations;
 }
 
-fn color_annotations(mut doc_colors: Vec<DocumentColor>) -> Option<DocumentColorSwatches> {
+fn color_annotations(
+    mut doc_colors: Vec<DocumentColor>,
+    background: Option<Color>,
+) -> Option<DocumentColorSwatches> {
     if doc_colors.is_empty() {
         return None;
     }
@@ -209,6 +242,7 @@ fn color_annotations(mut doc_colors: Vec<DocumentColor>) -> Option<DocumentColor
     let mut color_swatches = Vec::with_capacity(doc_colors.len());
     let mut color_swatches_padding = Vec::with_capacity(doc_colors.len());
     let mut colors = Vec::with_capacity(doc_colors.len());
+    let mut swatch_ranges = Vec::with_capacity(doc_colors.len());
     let mut color_ranges: Vec<(helix_core::syntax::Highlight, Range<usize>)> =
         Vec::with_capacity(doc_colors.len());
 
@@ -216,26 +250,19 @@ fn color_annotations(mut doc_colors: Vec<DocumentColor>) -> Option<DocumentColor
         let pos = range.start;
         color_swatches_padding.push(InlineAnnotation::new(pos, " ").with_inherited_background());
         color_swatches.push(InlineAnnotation::new(pos, "■").with_inherited_background());
-        let highlight = Theme::rgb_highlight(
-            (color.red * 255.).round() as u8,
-            (color.green * 255.).round() as u8,
-            (color.blue * 255.).round() as u8,
+        let (r, g, b) = composite_rgba(
+            [color.red, color.green, color.blue, color.alpha],
+            background,
         );
-        colors.push(highlight);
+        colors.push(Theme::rgb_highlight(r, g, b));
+        swatch_ranges.push(range.clone());
         // OverlayHighlights requires disjoint ranges. Keep the first range
         // when servers report overlapping colors, consistently across replies.
         if color_ranges
             .last()
             .is_none_or(|(_, previous)| previous.end <= range.start)
         {
-            color_ranges.push((
-                Theme::rgb_background_highlight(
-                    (color.red * 255.).round() as u8,
-                    (color.green * 255.).round() as u8,
-                    (color.blue * 255.).round() as u8,
-                ),
-                range,
-            ));
+            color_ranges.push((Theme::rgb_background_highlight(r, g, b), range));
         }
     }
 
@@ -243,6 +270,7 @@ fn color_annotations(mut doc_colors: Vec<DocumentColor>) -> Option<DocumentColor
         color_swatches,
         colors,
         color_swatches_padding,
+        swatch_ranges,
         color_ranges: Arc::new(color_ranges),
         layout_keys: None,
     };
@@ -250,11 +278,10 @@ fn color_annotations(mut doc_colors: Vec<DocumentColor>) -> Option<DocumentColor
     Some(annotations)
 }
 
-fn update_color_ranges(colors: &mut DocumentColorSwatches, changes: &ChangeSet) {
-    let color_ranges = Arc::make_mut(&mut colors.color_ranges);
+fn unaffected_by_edits(changes: &ChangeSet) -> impl FnMut(&Range<usize>) -> bool + '_ {
     let mut edits = changes.changes_iter().peekable();
-    color_ranges.retain(|(_, range)| {
-        // Both the ranges and edits are sorted, so each edit is scanned once.
+    move |range| {
+        // Ranges are sorted by start, so each edit is scanned once.
         while let Some((from, to, _)) = edits.peek() {
             if *to < range.start || (*to == range.start && from != to) {
                 edits.next();
@@ -270,13 +297,62 @@ fn update_color_ranges(colors: &mut DocumentColorSwatches, changes: &ChangeSet) 
             }
         });
         !affected
-    });
+    }
+}
+
+fn update_color_ranges(colors: &mut DocumentColorSwatches, changes: &ChangeSet) {
+    let color_ranges = Arc::make_mut(&mut colors.color_ranges);
+    let mut unaffected = unaffected_by_edits(changes);
+    color_ranges.retain(|(_, range)| unaffected(range));
     changes.update_positions(color_ranges.iter_mut().flat_map(|(_, range)| {
         [
             (&mut range.start, Assoc::After),
             (&mut range.end, Assoc::Before),
         ]
     }));
+}
+
+fn update_color_annotations(colors: &mut DocumentColorSwatches, changes: &ChangeSet) {
+    // Swatches without source ranges can only have their positions remapped.
+    if !colors.swatch_ranges.is_empty() {
+        let mut unaffected = unaffected_by_edits(changes);
+        let mut original_index = 0;
+        let mut retained = 0;
+        colors.swatch_ranges.retain(|range| {
+            let keep = unaffected(range);
+            if keep {
+                if original_index != retained {
+                    colors.color_swatches.swap(original_index, retained);
+                    colors.color_swatches_padding.swap(original_index, retained);
+                    colors.colors.swap(original_index, retained);
+                }
+                retained += 1;
+            }
+            original_index += 1;
+            keep
+        });
+        colors.color_swatches.truncate(retained);
+        colors.color_swatches_padding.truncate(retained);
+        colors.colors.truncate(retained);
+        changes.update_positions(colors.swatch_ranges.iter_mut().flat_map(|range| {
+            [
+                (&mut range.start, Assoc::After),
+                (&mut range.end, Assoc::Before),
+            ]
+        }));
+    }
+    for annotations in [
+        &mut colors.color_swatches,
+        &mut colors.color_swatches_padding,
+    ] {
+        changes.update_positions(
+            annotations
+                .iter_mut()
+                .map(|annotation| (&mut annotation.char_idx, Assoc::After)),
+        );
+    }
+    update_color_ranges(colors, changes);
+    colors.refresh_layout_keys();
 }
 
 pub(super) fn register_hooks(handlers: &Handlers) {
@@ -289,21 +365,8 @@ pub(super) fn register_hooks(handlers: &Handlers) {
 
     let tx = handlers.document_colors.clone();
     register_hook!(move |event: &mut DocumentDidChange<'_>| {
-        // Update the color swatch' positions, helping ensure they are displayed in the
-        // proper place.
-        let apply_color_swatch_changes = |annotations: &mut Vec<InlineAnnotation>| {
-            event.changes.update_positions(
-                annotations
-                    .iter_mut()
-                    .map(|annotation| (&mut annotation.char_idx, helix_core::Assoc::After)),
-            );
-        };
-
         if let Some(colors) = &mut event.doc.color_swatches {
-            apply_color_swatch_changes(&mut colors.color_swatches);
-            apply_color_swatch_changes(&mut colors.color_swatches_padding);
-            update_color_ranges(colors, event.changes);
-            colors.refresh_layout_keys();
+            update_color_annotations(colors, event.changes);
         }
 
         // Ghost transactions also change the document version and positions.
@@ -372,7 +435,7 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use helix_core::{syntax, Selection, Transaction};
-    use helix_view::{editor::Config, graphics::Color, ViewId};
+    use helix_view::{editor::Config, ViewId};
 
     use super::*;
 
@@ -469,13 +532,16 @@ mod tests {
 
     #[test]
     fn overlapping_responses_keep_deterministic_disjoint_value_ranges() {
-        let colors = color_annotations(vec![
-            color(0..6, blue(), 1),
-            color(2..5, blue(), 0),
-            color(10..12, red(), 0),
-            color(4..8, blue(), 0),
-            color(0..4, red(), 0),
-        ])
+        let colors = color_annotations(
+            vec![
+                color(0..6, blue(), 1),
+                color(2..5, blue(), 0),
+                color(10..12, red(), 0),
+                color(4..8, blue(), 0),
+                color(0..4, red(), 0),
+            ],
+            None,
+        )
         .unwrap();
 
         assert_eq!(colors.color_swatches.len(), 5);
@@ -499,16 +565,19 @@ mod tests {
 
     #[test]
     fn color_channels_round_to_the_nearest_display_byte() {
-        let colors = color_annotations(vec![color(
-            0..10,
-            lsp::Color {
-                red: 0.9826614,
-                green: 44.0 / 255.0,
-                blue: 54.0 / 255.0,
-                alpha: 1.0,
-            },
-            0,
-        )])
+        let colors = color_annotations(
+            vec![color(
+                0..10,
+                lsp::Color {
+                    red: 0.9826614,
+                    green: 44.0 / 255.0,
+                    blue: 54.0 / 255.0,
+                    alpha: 1.0,
+                },
+                0,
+            )],
+            None,
+        )
         .unwrap();
         assert_eq!(
             Theme::default().highlight(colors.colors[0]).fg,
@@ -517,17 +586,88 @@ mod tests {
     }
 
     #[test]
-    fn edits_remove_changed_values_and_map_unaffected_adjacent_ranges() {
+    fn swatches_and_values_composite_alpha_like_hover() {
+        let theme = Theme::default();
+        for (background, translucent, transparent) in [
+            (
+                Some(Color::Rgb(0, 0, 0)),
+                Color::Rgb(51, 0, 0),
+                Color::Rgb(0, 0, 0),
+            ),
+            (
+                Some(Color::Rgb(255, 255, 255)),
+                Color::Rgb(255, 204, 204),
+                Color::Rgb(255, 255, 255),
+            ),
+            (None, Color::Rgb(255, 0, 0), Color::Rgb(0, 0, 0)),
+            (
+                Some(Color::Black),
+                Color::Rgb(255, 0, 0),
+                Color::Rgb(0, 0, 0),
+            ),
+        ] {
+            let colors = color_annotations(
+                vec![
+                    color(
+                        0..20,
+                        lsp::Color {
+                            alpha: 0.2,
+                            ..red()
+                        },
+                        0,
+                    ),
+                    color(
+                        21..32,
+                        lsp::Color {
+                            red: 0.0,
+                            green: 0.0,
+                            blue: 0.0,
+                            alpha: 0.0,
+                        },
+                        0,
+                    ),
+                ],
+                background,
+            )
+            .unwrap();
+            for (index, (css, expected)) in [
+                ("rgba(255, 0, 0, 0.2)", translucent),
+                ("transparent", transparent),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    crate::ui::color::parse_css_color(css, background),
+                    Some(expected)
+                );
+                assert_eq!(theme.highlight(colors.colors[index]).fg, Some(expected));
+                assert_eq!(
+                    theme.highlight(colors.color_ranges[index].0).bg,
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edits_remove_changed_swatches_and_values_and_map_remaining_ranges() {
         let text = Rope::from_str("x#f00#0f0#00f\n");
-        let mut colors = color_annotations(vec![
-            color(1..5, red(), 0),
-            color(5..9, blue(), 0),
-            color(9..13, red(), 0),
-        ])
+        let mut colors = color_annotations(
+            vec![
+                color(1..5, red(), 0),
+                color(5..9, red(), 0),
+                color(9..13, blue(), 0),
+            ],
+            None,
+        )
         .unwrap();
         let prior_ranges = Arc::clone(&colors.color_ranges);
+        let prior_layout = colors.layout_keys;
         let insertion = Transaction::change(&text, [(0, 0, Some("😀".into()))].into_iter());
-        update_color_ranges(&mut colors, insertion.changes());
+        update_color_annotations(&mut colors, insertion.changes());
+        assert_eq!(colors.swatch_ranges, [2..6, 6..10, 10..14]);
+        assert_ne!(colors.layout_keys, prior_layout);
         assert_eq!(
             prior_ranges
                 .iter()
@@ -548,15 +688,56 @@ mod tests {
         insertion.apply(&mut updated_text);
         // Insertion at a shared boundary can change either color token.
         let boundary = Transaction::change(&updated_text, [(6, 6, Some("a".into()))].into_iter());
-        update_color_ranges(&mut colors, boundary.changes());
+        update_color_annotations(&mut colors, boundary.changes());
         assert_eq!(colors.color_ranges[0].1, 11..15);
         assert_eq!(colors.color_ranges.len(), 1);
+        assert_eq!(colors.swatch_ranges.len(), 1);
+        assert_eq!(colors.swatch_ranges[0], 11..15);
+        assert_eq!(colors.colors, [Theme::rgb_highlight(0, 0, 255)]);
+        for annotations in [&colors.color_swatches, &colors.color_swatches_padding] {
+            assert_eq!(annotations.len(), 1);
+            assert_eq!(annotations[0].char_idx, 11);
+        }
 
         boundary.apply(&mut updated_text);
         let replacement =
             Transaction::change(&updated_text, [(12, 13, Some("b".into()))].into_iter());
-        update_color_ranges(&mut colors, replacement.changes());
+        update_color_annotations(&mut colors, replacement.changes());
         assert!(colors.color_ranges.is_empty());
+        assert!(colors.swatch_ranges.is_empty());
+        assert!(colors.color_swatches.is_empty());
+        assert!(colors.color_swatches_padding.is_empty());
+        assert!(colors.colors.is_empty());
+    }
+
+    #[test]
+    fn replacement_preserves_swatches_touching_its_edges() {
+        let text = Rope::from_str("#f00#00f#f00\n");
+        let mut colors = color_annotations(
+            vec![
+                color(0..4, red(), 0),
+                color(4..8, blue(), 0),
+                color(8..12, red(), 0),
+            ],
+            None,
+        )
+        .unwrap();
+        let replacement = Transaction::change(&text, [(4, 8, Some("x".into()))].into_iter());
+        update_color_annotations(&mut colors, replacement.changes());
+        assert_eq!(colors.swatch_ranges, [0..4, 5..9]);
+        assert_eq!(colors.colors, [Theme::rgb_highlight(255, 0, 0); 2]);
+        for annotations in [&colors.color_swatches, &colors.color_swatches_padding] {
+            assert_eq!(annotations.len(), 2);
+            assert_eq!(annotations[0].char_idx, 0);
+            assert_eq!(annotations[1].char_idx, 5);
+        }
+        assert_eq!(
+            *colors.color_ranges,
+            [
+                (Theme::rgb_background_highlight(255, 0, 0), 0..4),
+                (Theme::rgb_background_highlight(255, 0, 0), 5..9),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -571,14 +752,14 @@ mod tests {
             version,
             &path,
             &current,
-            vec![color(0..4, blue(), 0)],
+            color_annotations(vec![color(0..4, blue(), 0)], None),
         );
         attach_document_colors(
             &mut doc,
             version,
             &path,
             &stale,
-            vec![color(0..4, red(), 0)],
+            color_annotations(vec![color(0..4, red(), 0)], None),
         );
         assert_eq!(
             doc.color_swatches.as_ref().unwrap().colors[0],
@@ -591,28 +772,42 @@ mod tests {
         let mut doc = document();
         let path = doc.path().unwrap().to_owned();
         let version = doc.version();
-        let stale = doc.color_swatch_controller.restart();
+        // Keep this handle live so the version and path checks are exercised
+        // independently of cancellation.
+        let mut controller = helix_event::TaskController::new();
+        let stale = controller.restart();
         let edit = Transaction::change(doc.text(), [(0, 0, Some(" ".into()))].into_iter());
         doc.apply(&edit, ViewId::default());
+        assert_ne!(doc.version(), version);
         attach_document_colors(
             &mut doc,
             version,
             &path,
             &stale,
-            vec![color(0..4, red(), 0)],
+            color_annotations(vec![color(0..4, red(), 0)], None),
         );
         assert!(doc.color_swatches.is_none());
 
         let version = doc.version();
-        let stale = doc.color_swatch_controller.restart();
+        let prior_path = doc.color_swatch_controller.restart();
         doc.set_path(Some(Path::new("/tmp/helix-other-color-test.css")));
+        assert!(!stale.is_canceled());
+        attach_document_colors(
+            &mut doc,
+            version,
+            &path,
+            &stale,
+            color_annotations(vec![color(1..5, red(), 0)], None),
+        );
+        assert!(doc.color_swatches.is_none());
+
         doc.set_path(Some(&path));
         attach_document_colors(
             &mut doc,
             version,
             &path,
-            &stale,
-            vec![color(1..5, red(), 0)],
+            &prior_path,
+            color_annotations(vec![color(1..5, red(), 0)], None),
         );
         assert!(doc.color_swatches.is_none());
     }
@@ -623,7 +818,7 @@ mod tests {
         let path = doc.path().unwrap().to_owned();
         let version = doc.version();
         let stale = doc.color_swatch_controller.restart();
-        doc.color_swatches = color_annotations(vec![color(0..4, red(), 0)]);
+        doc.color_swatches = color_annotations(vec![color(0..4, red(), 0)], None);
         doc.set_language(None, &syntax::Loader::default());
         assert!(doc.color_swatches.is_none());
         attach_document_colors(
@@ -631,7 +826,7 @@ mod tests {
             version,
             &path,
             &stale,
-            vec![color(0..4, red(), 0)],
+            color_annotations(vec![color(0..4, red(), 0)], None),
         );
         assert!(doc.color_swatches.is_none());
     }

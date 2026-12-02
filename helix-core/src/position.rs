@@ -221,6 +221,13 @@ impl GraphemePositionCache {
         // could change regional-indicator pairing or other Unicode boundaries.
         let mut graphemes = text.graphemes_at(text.char_to_byte(char_pos));
         while char_pos < target {
+            // Leave the final grapheme (and the checkpoint boundary) to the
+            // ordinary step so that its Unicode fallback and cache spacing agree.
+            let next_checkpoint = last_checkpoint.saturating_add(COORD_CHECKPOINT_INTERVAL);
+            let limit = target.min(next_checkpoint).saturating_sub(char_pos + 1);
+            let run = graphemes.take_ascii_run(limit).len();
+            char_pos += run;
+            col += run;
             let grapheme = graphemes.next().unwrap();
             let chars = grapheme.len_chars();
             char_pos += chars;
@@ -323,7 +330,11 @@ pub fn visual_offset_from_block(
         DocumentFormatter::new_at_prev_checkpoint(text, text_fmt, annotations, target);
     let block_start = formatter.block_start();
 
-    while let Some(grapheme) = formatter.next() {
+    loop {
+        formatter.skip_ascii_before(pos);
+        let Some(grapheme) = formatter.next() else {
+            break;
+        };
         last_pos = grapheme.visual_pos;
         if formatter.next_char_pos() > pos {
             return (grapheme.visual_pos, block_start);
@@ -351,7 +362,7 @@ pub enum VisualOffsetError {
 }
 
 /// Returns the visual offset from the start of the visual line
-/// that contains anchor.
+/// that contains anchor. The relative row must be less than `max_rows`.
 pub fn visual_offset_from_anchor(
     text: RopeSlice,
     anchor: usize,
@@ -366,14 +377,12 @@ pub fn visual_offset_from_anchor(
         let row = target_line
             .checked_sub(anchor_line)
             .ok_or(VisualOffsetError::PosBeforeAnchorRow)?;
-        if row > max_rows {
+        if row >= max_rows {
             return Err(VisualOffsetError::PosAfterMaxRow);
         }
-        if row < max_rows {
-            let (mut position, _) = visual_offset_from_block(text, pos, pos, text_fmt, annotations);
-            position.row = row;
-            return Ok((position, text.line_to_char(anchor_line)));
-        }
+        let (mut position, _) = visual_offset_from_block(text, pos, pos, text_fmt, annotations);
+        position.row = row;
+        return Ok((position, text.line_to_char(anchor_line)));
     }
     if pos >= anchor
         && pos <= text.len_chars()
@@ -388,7 +397,7 @@ pub fn visual_offset_from_anchor(
             let (mut target_pos, _) =
                 visual_offset_from_block(text, anchor, pos, text_fmt, annotations);
             target_pos.row -= anchor_pos.row;
-            if target_pos.row < max_rows || pos == anchor {
+            if target_pos.row < max_rows {
                 return Ok((target_pos, block_start));
             }
         }
@@ -416,21 +425,24 @@ pub fn visual_offset_from_anchor(
     while let Some(grapheme) = formatter.next() {
         last_pos = grapheme.visual_pos;
 
-        if formatter.next_char_pos() > pos {
-            if let Some(anchor_line) = anchor_line {
-                last_pos.row -= anchor_line;
-                return Ok((last_pos, block_start));
-            } else {
-                found_pos = Some(last_pos);
-            }
+        let reached_pos = formatter.next_char_pos() > pos;
+        if anchor_line.is_none() && found_pos.is_none() && reached_pos {
+            found_pos = Some(last_pos);
         }
-        if formatter.next_char_pos() > anchor && anchor_line.is_none() {
+        // The synthetic EOF cell consumes no characters, but it can still
+        // be the anchor for a target seen on an earlier part of the row.
+        if anchor_line.is_none()
+            && (formatter.next_char_pos() > anchor
+                || (found_pos.is_some() && grapheme.source.is_eof()))
+        {
             if let Some(mut found_pos) = found_pos {
-                return if found_pos.row == last_pos.row {
+                return if found_pos.row != last_pos.row {
+                    Err(VisualOffsetError::PosBeforeAnchorRow)
+                } else if max_rows == 0 {
+                    Err(VisualOffsetError::PosAfterMaxRow)
+                } else {
                     found_pos.row = 0;
                     Ok((found_pos, block_start))
-                } else {
-                    Err(VisualOffsetError::PosBeforeAnchorRow)
                 };
             } else {
                 anchor_line = Some(last_pos.row);
@@ -441,6 +453,10 @@ pub fn visual_offset_from_anchor(
             // Compare relative rows so usize::MAX can request an unbounded scan.
             if grapheme.visual_pos.row.saturating_sub(anchor_line) >= max_rows {
                 return Err(VisualOffsetError::PosAfterMaxRow);
+            }
+            if reached_pos {
+                last_pos.row -= anchor_line;
+                return Ok((last_pos, block_start));
             }
             if !text_fmt.soft_wrap && checked_line != Some(grapheme.line_idx) {
                 checked_line = Some(grapheme.line_idx);
@@ -466,12 +482,28 @@ pub fn visual_offset_from_anchor(
                 }
             }
         }
+        // Process the first grapheme on each row normally for the row limit.
+        // Within a row, the next observation is the anchor or target position.
+        if formatter.next_visual_pos().row == grapheme.visual_pos.row {
+            let stop = if found_pos.is_some() {
+                anchor
+            } else if anchor_line.is_some() {
+                pos
+            } else {
+                pos.min(anchor)
+            };
+            formatter.skip_ascii_before(stop);
+        }
     }
 
     let anchor_line = anchor_line.unwrap_or(last_pos.row);
     last_pos.row -= anchor_line;
 
-    Ok((last_pos, block_start))
+    if last_pos.row >= max_rows {
+        Err(VisualOffsetError::PosAfterMaxRow)
+    } else {
+        Ok((last_pos, block_start))
+    }
 }
 
 /// Convert (line, column) coordinates to a character index.
@@ -657,7 +689,24 @@ pub fn char_idx_at_visual_block_offset(
     let (mut last_char_idx, mut last_row) = formatter.previous_document_position();
     let mut found_non_virtual_on_row =
         formatter.next_char_pos() > formatter.block_start() && last_row == row;
-    for grapheme in &mut formatter {
+    let plain = !text_fmt.soft_wrap && annotations.is_empty();
+    loop {
+        if plain {
+            let visual = formatter.next_visual_pos();
+            let distance = match visual.row.cmp(&row) {
+                Ordering::Less => usize::MAX,
+                Ordering::Equal => column.saturating_sub(visual.col),
+                Ordering::Greater => 0,
+            };
+            if formatter.skip_ascii_before(formatter.next_char_pos().saturating_add(distance)) != 0
+            {
+                (last_char_idx, last_row) = formatter.previous_document_position();
+                found_non_virtual_on_row |= last_row == row;
+            }
+        }
+        let Some(grapheme) = formatter.next() else {
+            break;
+        };
         match grapheme.visual_pos.row.cmp(&row) {
             Ordering::Equal => {
                 if grapheme.visual_pos.col + grapheme.width() > column {
@@ -690,6 +739,178 @@ mod test {
     use super::*;
     use crate::text_annotations::InlineAnnotation;
     use crate::Rope;
+
+    #[test]
+    fn anchor_lookup_excludes_the_whole_row_at_the_limit() {
+        let text = RopeSlice::from("a\r\nbc\r\nd");
+        let format = TextFormat::default();
+        let inline = [InlineAnnotation::new(3, "■")];
+        let mut annotated = TextAnnotations::default();
+        annotated.add_inline_annotations(&inline, None);
+
+        for annotations in [&TextAnnotations::default(), &annotated] {
+            for target in [3, 4] {
+                assert_eq!(
+                    visual_offset_from_anchor(text, 0, target, &format, annotations, 1),
+                    Err(VisualOffsetError::PosAfterMaxRow)
+                );
+                assert_eq!(
+                    visual_offset_from_anchor(text, 0, target, &format, annotations, 2)
+                        .unwrap()
+                        .0
+                        .row,
+                    1
+                );
+            }
+            assert_eq!(
+                visual_offset_from_anchor(text, 0, 0, &format, annotations, 0),
+                Err(VisualOffsetError::PosAfterMaxRow)
+            );
+        }
+    }
+
+    #[test]
+    fn anchor_lookup_retains_an_earlier_target_until_it_reaches_the_anchor() {
+        let text = RopeSlice::from("abcdefghijklmnopqrstuvwxyz");
+        let format = TextFormat {
+            soft_wrap: true,
+            viewport_width: 10,
+            wrap_indicator: "".into(),
+            max_wrap: 0,
+            ..TextFormat::default()
+        };
+        let annotations = TextAnnotations::default();
+        assert_eq!(
+            visual_offset_from_anchor(text, 8, 2, &format, &annotations, 1),
+            Ok((Position::new(0, 2), 0))
+        );
+        assert_eq!(
+            visual_offset_from_anchor(text, 15, 2, &format, &annotations, 1),
+            Err(VisualOffsetError::PosBeforeAnchorRow)
+        );
+        assert_eq!(
+            visual_offset_from_anchor(text, text.len_chars(), 2, &format, &annotations, 1),
+            Err(VisualOffsetError::PosBeforeAnchorRow)
+        );
+        assert_eq!(
+            visual_offset_from_anchor(text, text.len_chars(), 24, &format, &annotations, 1),
+            Ok((Position::new(0, 4), 0))
+        );
+        let long = "x".repeat(4096);
+        assert_eq!(
+            visual_offset_from_anchor(
+                RopeSlice::from(long.as_str()),
+                3500,
+                1000,
+                &TextFormat::default(),
+                &annotations,
+                0
+            ),
+            Err(VisualOffsetError::PosAfterMaxRow)
+        );
+        assert_eq!(
+            visual_offset_from_anchor(
+                RopeSlice::from(long.as_str()),
+                3500,
+                1000,
+                &TextFormat::default(),
+                &annotations,
+                1
+            ),
+            Ok((Position::new(0, 1000), 0))
+        );
+    }
+
+    #[test]
+    fn single_chunk_ascii_keeps_raw_and_visual_checkpoints() {
+        use crate::doc_formatter::FormatterCache;
+        use std::sync::Arc;
+        let source = "x".repeat(8192);
+        let text = RopeSlice::from(source.as_str());
+        let raw = GraphemePositionCache::default();
+        let format = TextFormat {
+            checkpoint_cache: Some(Arc::new(FormatterCache::default())),
+            ..TextFormat::default()
+        };
+        let annotations = TextAnnotations::default();
+        raw.coords_at_pos(text, 8191);
+        visual_offset_from_block(text, 0, 8191, &format, &annotations);
+        let raw = raw.0.lock();
+        for pos in (1024..8192).step_by(1024) {
+            assert_eq!(raw.lines[&0].checkpoints.get(&pos), Some(&pos));
+            let resumed =
+                DocumentFormatter::new_at_prev_checkpoint(text, &format, &annotations, pos);
+            assert_eq!(resumed.next_char_pos(), pos);
+            assert_eq!(resumed.next_visual_pos(), Position::new(0, pos));
+        }
+    }
+
+    #[test]
+    fn cold_column_lookup_preserves_regional_indicator_pairing_across_chunks() {
+        let rope = Rope::from_str(&format!("{}\n{}", "x".repeat(976), "🇦".repeat(770)));
+        let text = rope.slice(..);
+        let format = TextFormat::default();
+        let plain = TextAnnotations::default();
+        let past_eof = [InlineAnnotation::new(text.len_chars() + 1, "unused")];
+        let mut ordinary = TextAnnotations::default();
+        ordinary.add_inline_annotations(&past_eof, None);
+        for col in [1, 31, 127, 479, 480, 481, 700] {
+            assert_eq!(
+                char_idx_at_visual_block_offset(text, 0, 1, col, &format, &plain),
+                char_idx_at_visual_block_offset(text, 0, 1, col, &format, &ordinary)
+            );
+        }
+    }
+
+    #[test]
+    fn cold_visual_queries_match_grapheme_traversal() {
+        let source = format!(
+            "{}\r\n{}\t界e\u{301}\u{600}a🇵🇱👩‍💻\x00\x1b\x7f\x0b\x0c{}\n",
+            "z".repeat(2400),
+            " ".repeat(1100),
+            "y".repeat(1700)
+        );
+        // A single rope chunk spans multiple checkpoints. An unreachable
+        // annotation keeps the reference formatter on ordinary traversal.
+        let text = RopeSlice::from(source.as_str());
+        let unreachable = [InlineAnnotation::new(text.len_chars() + 1, "unused")];
+        let mut reference = TextAnnotations::default();
+        reference.add_inline_annotations(&unreachable, None);
+        let plain = TextAnnotations::default();
+        let format = TextFormat::default();
+        for row in 0..=text.len_lines() {
+            for column in [
+                0,
+                31,
+                32,
+                1024,
+                1099,
+                1100,
+                1101,
+                1104,
+                1105,
+                1106,
+                2800,
+                usize::MAX,
+            ] {
+                assert_eq!(
+                    char_idx_at_visual_block_offset(text, 75, row, column, &format, &plain),
+                    char_idx_at_visual_block_offset(text, 75, row, column, &format, &reference),
+                    "row={row}, column={column}",
+                );
+            }
+        }
+        let anchor = 1800;
+        for pos in [anchor, 2400, 3509, text.len_chars(), usize::MAX] {
+            for rows in [0, 1, 2, usize::MAX] {
+                assert_eq!(
+                    visual_offset_from_anchor(text, anchor, pos, &format, &plain, rows),
+                    visual_offset_from_anchor(text, anchor, pos, &format, &reference, rows),
+                    "pos={pos}, rows={rows}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn visual_offset_from_wrapped_anchor_accepts_unbounded_row_limit() {

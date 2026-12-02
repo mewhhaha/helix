@@ -22,6 +22,16 @@ mod diagnostics;
 /// To reserve space for virtual text lines (which is then filled by this trait) emit appropriate
 /// [`LineAnnotation`](helix_core::text_annotations::LineAnnotation)s in [`helix_view::View::text_annotations`]
 pub trait Decoration {
+    /// Whether a virtual grapheme can trigger or conceal a grapheme anchor.
+    fn decorate_virtual_graphemes(&self) -> bool {
+        true
+    }
+
+    /// Whether the virtual-line callback needs the exact width of a clipped line.
+    fn needs_line_width(&self) -> bool {
+        true
+    }
+
     /// Called **before** a **visual** line is rendered. A visual line does not
     /// necessarily correspond to a single line in a document as soft wrapping can
     /// spread a single document line across multiple visual lines.
@@ -86,6 +96,10 @@ pub trait Decoration {
 }
 
 impl<F: FnMut(&mut TextRenderer, LinePos)> Decoration for F {
+    fn needs_line_width(&self) -> bool {
+        false
+    }
+
     fn decorate_line(&mut self, renderer: &mut TextRenderer, pos: LinePos) {
         self(renderer, pos);
     }
@@ -107,7 +121,13 @@ impl<'a> DecorationManager<'a> {
         }
     }
 
-    /// Whether skipping an invisible text tail preserves every pending callback.
+    pub fn needs_line_width(&self) -> bool {
+        self.decorations
+            .iter()
+            .any(|(decoration, _)| decoration.needs_line_width())
+    }
+
+    /// First character that must receive a grapheme callback.
     pub fn next_anchor(&self) -> usize {
         self.decorations
             .iter()
@@ -118,6 +138,9 @@ impl<'a> DecorationManager<'a> {
 
     pub fn decorate_grapheme(&mut self, renderer: &mut TextRenderer, grapheme: &FormattedGrapheme) {
         for (decoration, hook_char_idx) in &mut self.decorations {
+            if grapheme.is_virtual() && !decoration.decorate_virtual_graphemes() {
+                continue;
+            }
             loop {
                 match (*hook_char_idx).cmp(&grapheme.char_idx) {
                     // this grapheme has been concealed or we are at the first grapheme
@@ -159,6 +182,14 @@ pub struct Cursor<'a> {
     pub primary_cursor: usize,
 }
 impl Decoration for Cursor<'_> {
+    fn decorate_virtual_graphemes(&self) -> bool {
+        false
+    }
+
+    fn needs_line_width(&self) -> bool {
+        false
+    }
+
     fn reset_pos(&mut self, pos: usize) -> usize {
         if pos <= self.primary_cursor {
             self.primary_cursor
@@ -173,7 +204,8 @@ impl Decoration for Cursor<'_> {
         grapheme: &FormattedGrapheme,
     ) -> usize {
         if renderer.column_in_bounds(grapheme.visual_pos.col, grapheme.width())
-            && renderer.offset.row < grapheme.visual_pos.row
+            && renderer.offset.row <= grapheme.visual_pos.row
+            && grapheme.visual_pos.row < renderer.offset.row + renderer.viewport.height as usize
         {
             let position = grapheme.visual_pos - renderer.offset;
             self.cache.set(Some(position));

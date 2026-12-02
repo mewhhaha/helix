@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -297,20 +297,63 @@ fn read_sidecar(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn lock(path: &Path) -> Result<File> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
-    let file = OpenOptions::new()
+fn current_lock(path: &Path, create: bool) -> Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
-        .open(PathBuf::from(name))?;
-    file.lock().context("Cannot lock review sidecar")?;
-    Ok(file)
+        .create(create)
+        .truncate(false);
+    #[cfg(windows)]
+    if create {
+        // Keep the lock name alive while any writer has it open.
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(3); // FILE_SHARE_READ | FILE_SHARE_WRITE
+    }
+    loop {
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        file.lock().context("Cannot lock review sidecar")?;
+        #[cfg(unix)]
+        {
+            // A cleaner may have unlinked the lock while we waited on it.
+            use std::os::unix::fs::MetadataExt;
+            let held = file.metadata()?;
+            match std::fs::metadata(path) {
+                Ok(named) if (held.dev(), held.ino()) == (named.dev(), named.ino()) => (),
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        return Ok(Some(file));
+    }
 }
 
 impl ReviewStore {
+    pub(super) fn clean_orphan_lock(path: &Path, dry_run: bool) -> Result<bool> {
+        let sidecar = path.with_extension("");
+        if sidecar.try_exists()? {
+            return Ok(false);
+        }
+        if dry_run {
+            return Ok(true);
+        }
+        let Some(_guard) = current_lock(path, false)? else {
+            return Ok(false);
+        };
+        if sidecar.try_exists()? {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
+        Ok(true)
+    }
+
     pub fn data(&self) -> &ReviewSidecar {
         &self.data
     }
@@ -330,7 +373,10 @@ impl ReviewStore {
     fn save_locked(&self, path: &Path) -> Result<()> {
         self.data.validate()?;
         if self.data.reviews.is_empty() && self.data.threads.is_empty() {
-            std::fs::remove_file(path)?;
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                result => result?,
+            }
         } else {
             let mut bytes = serde_json::to_vec_pretty(&self.data)?;
             bytes.push(b'\n');
@@ -350,7 +396,9 @@ impl ReviewStore {
 
     pub fn transaction<T>(source: &Path, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let path = sidecar_path(source);
-        let _guard = lock(&path)?;
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let _guard = current_lock(Path::new(&lock_path), true)?;
         let mut store = Self::load(source)?;
         let result = edit(&mut store)?;
         if store.dirty {

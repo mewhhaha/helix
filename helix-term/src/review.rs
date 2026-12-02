@@ -22,6 +22,8 @@ const HELP: &str = "\
 Local review threads for Helix and agents. All results are JSON.
 
 USAGE:
+    hx review status [DIR] [--all]
+    hx review clean [DIR] [--resolved] [--dry-run]
     hx review start FILE [--target REF] [--pr URL]
     hx review list FILE [--review ID | --all]
     hx review add FILE [--review ID] --line N [--end-line N]
@@ -40,6 +42,9 @@ Add requires the file and HEAD to still match the captured snapshot.
 Lines/columns are 1-based; columns count Unicode characters. End lines are
 inclusive and an explicit end column is exclusive. Omitted columns select
 whole lines. Deleted-text positions use the base file's line numbers.
+Status counts every review and thread. --all also includes the review sessions.
+Clean removes empty sidecars and orphan locks. --resolved includes sidecars
+with only resolved threads. Use --dry-run to preview the paths.
 Authors default to HELIX_REVIEW_AUTHOR, USER, USERNAME, then 'user'.
 Comments remain local in FILE.review.json. No command publishes to GitHub.
 ";
@@ -52,6 +57,8 @@ struct Arguments {
 
 fn command_options(command: &str) -> Option<&'static [&'static str]> {
     Some(match command {
+        "status" => &["all"],
+        "clean" => &["resolved", "dry-run"],
         "start" => &["target", "pr"],
         "list" => &["review", "all"],
         "add" => &[
@@ -91,7 +98,13 @@ impl Arguments {
         }
         let allowed = command_options(&command)
             .with_context(|| format!("Unknown review command '{command}'; use hx review --help"))?;
-        let source = args.next().context("Specify the source file")?;
+        let directory = matches!(command.as_str(), "status" | "clean");
+        let mut args = args.peekable();
+        let source = if directory && args.peek().is_none_or(|arg| arg.starts_with("--")) {
+            ".".into()
+        } else {
+            args.next().context("Specify the source file")?
+        };
         if matches!(source.as_str(), "--help" | "-h") {
             return Ok(None);
         }
@@ -100,10 +113,14 @@ impl Arguments {
             "Specify FILE before review options"
         );
         let source = helix_stdx::path::canonicalize(PathBuf::from(source));
-        ensure!(
-            !source.is_dir() && source.parent().is_some_and(Path::is_dir),
-            "Review source must be a file with an existing parent directory"
-        );
+        if directory {
+            ensure!(source.is_dir(), "Review root must be an existing directory");
+        } else {
+            ensure!(
+                !source.is_dir() && source.parent().is_some_and(Path::is_dir),
+                "Review source must be a file with an existing parent directory"
+            );
+        }
         let mut options = BTreeMap::new();
         while let Some(arg) = args.next() {
             if matches!(arg.as_str(), "--help" | "-h") {
@@ -116,7 +133,7 @@ impl Arguments {
                 allowed.contains(&name),
                 "Unknown option {arg} for review {command}"
             );
-            let value = if name == "all" {
+            let value = if matches!(name, "all" | "resolved" | "dry-run") {
                 String::new()
             } else {
                 args.next()
@@ -312,25 +329,27 @@ fn add(args: &Arguments) -> Result<Value> {
         }
         let mut controller = helix_event::TaskController::new();
         let cancel = controller.restart();
-        let current = helix_vcs::DiffProviderRegistry::default().review_base(
-            &args.source,
-            "HEAD",
-            false,
-            &cancel,
-        )?;
+        let current =
+            helix_vcs::DiffProviderRegistry::default().head_commit(&args.source, false, &cancel)?;
         ensure!(
-            review.snapshot.head_commit.as_deref() == Some(current.revision.head_commit.as_str()),
+            review.snapshot.head_commit.as_deref() == Some(current.as_str()),
             "HEAD changed since review start; start the review again before adding findings"
         );
         if let Some(expected) = args.get("expected-head") {
-            ensure!(
-                current.revision.head_commit == expected,
-                "HEAD does not match --expected-head"
-            );
+            ensure!(current == expected, "HEAD does not match --expected-head");
         }
         let (side, selected_text) = match args.get("side").unwrap_or("current") {
             "current" => (CommentSide::Current, text.clone()),
-            "base" => (CommentSide::Base, base_text(args, &review, encoding)?),
+            "base" => {
+                let base = base_text(args, &review, encoding)?;
+                if let Some(expected) = &review.snapshot.base_content_hash {
+                    ensure!(
+                        &content_hash(base.slice(..)) == expected,
+                        "Base content changed; re-run hx review start before adding findings"
+                    );
+                }
+                (CommentSide::Base, base)
+            }
             _ => bail!("--side must be current or base"),
         };
         let range = line_range(args, &selected_text)?;
@@ -405,17 +424,23 @@ fn list(args: &Arguments) -> Result<Value> {
         }
     }
     let mut bases = BTreeMap::new();
+    let mut base_errors = BTreeMap::<String, String>::new();
     for (id, threads) in by_base {
-        if let Ok(base) = base_text(args, store.session(id).unwrap(), encoding) {
-            locations.extend(anchor::locate_threads(base.slice(..), threads)?);
-            bases.insert(
-                id,
-                Base {
-                    text: base,
-                    hunks: Default::default(),
-                },
-            );
-        }
+        let base = match base_text(args, store.session(id).unwrap(), encoding) {
+            Ok(base) => base,
+            Err(error) => {
+                base_errors.insert(id.clone(), format!("{error:#}"));
+                continue;
+            }
+        };
+        locations.extend(anchor::locate_threads(base.slice(..), threads)?);
+        bases.insert(
+            id,
+            Base {
+                text: base,
+                hunks: Default::default(),
+            },
+        );
     }
     let mut threads = Vec::new();
     for thread in selected_threads {
@@ -437,6 +462,7 @@ fn list(args: &Arguments) -> Result<Value> {
         });
         let status = match (thread.resolved, &located, base) {
             (true, _, _) => "resolved",
+            (_, _, None) if thread.anchor.side == CommentSide::Base => "base_unavailable",
             (_, None, _) => "outdated",
             (_, Some(range), Some(base)) => match base
                 .hunks
@@ -456,8 +482,117 @@ fn list(args: &Arguments) -> Result<Value> {
         }));
     }
     Ok(
-        json!({ "source": args.source, "active_review": store.data().active_review, "reviews": store.data().reviews, "threads": threads }),
+        json!({ "source": args.source, "active_review": store.data().active_review, "reviews": store.data().reviews, "threads": threads, "base_errors": base_errors }),
     )
+}
+
+fn review_paths(root: &Path, include_locks: bool) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![root.to_owned()];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("Cannot scan {}", dir.display()))?
+        {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if name != ".git" && name != "target" {
+                    dirs.push(entry.path());
+                }
+            } else if kind.is_file() {
+                let bytes = name.as_encoded_bytes();
+                if bytes.ends_with(b".review.json") && bytes.len() > b".review.json".len()
+                    || include_locks && bytes.ends_with(b".review.json.lock")
+                {
+                    let path = entry.path();
+                    ensure!(
+                        path.to_str().is_some(),
+                        "Review path cannot be represented in JSON: {}",
+                        path.display()
+                    );
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn status(args: &Arguments) -> Result<Value> {
+    let mut files = Vec::new();
+    let (mut reviews, mut threads, mut resolved) = (0, 0, 0);
+    for sidecar in review_paths(&args.source, false)? {
+        let source = sidecar.with_extension("").with_extension("");
+        let store = ReviewStore::load(&source)
+            .with_context(|| format!("Cannot load {}", sidecar.display()))?;
+        let data = store.data();
+        let done = data.threads.iter().filter(|thread| thread.resolved).count();
+        let mut summary = json!({
+            "source": source, "sidecar": sidecar, "active_review": data.active_review,
+            "review_count": data.reviews.len(), "thread_count": data.threads.len(),
+            "open_threads": data.threads.len() - done, "resolved_threads": done
+        });
+        if args.get("all").is_some() {
+            summary["reviews"] = json!(data.reviews);
+        }
+        files.push(summary);
+        reviews += data.reviews.len();
+        threads += data.threads.len();
+        resolved += done;
+    }
+    Ok(json!({"root": args.source, "files": files, "totals": {
+        "file_count": files.len(), "review_count": reviews, "thread_count": threads,
+        "open_threads": threads - resolved, "resolved_threads": resolved
+    }}))
+}
+
+fn clean(args: &Arguments) -> Result<Value> {
+    let dry_run = args.get("dry-run").is_some();
+    let resolved = args.get("resolved").is_some();
+    let mut paths = Vec::new();
+    let candidates = review_paths(&args.source, true)?;
+    for path in &candidates {
+        if path.extension().is_some_and(|ext| ext == "lock") {
+            let sidecar = path.with_extension("");
+            if (dry_run && paths.binary_search(&sidecar).is_ok())
+                || ReviewStore::clean_orphan_lock(path, dry_run)?
+            {
+                paths.push(path.clone());
+            }
+            continue;
+        }
+        let source = path.with_extension("").with_extension("");
+        let eligible =
+            |store: &ReviewStore| store.data().threads.iter().all(|t| resolved && t.resolved);
+        if !eligible(&ReviewStore::load(&source)?) {
+            continue;
+        }
+        if !dry_run {
+            let removed = ReviewStore::transaction(&source, |store| {
+                if !path.try_exists()? || !eligible(store) {
+                    return Ok(false);
+                }
+                std::fs::remove_file(path)?;
+                Ok(true)
+            })?;
+            if !removed {
+                continue;
+            }
+            // A copied sidecar may have no companion lock until this transaction.
+            let lock = path.with_extension("json.lock");
+            if candidates.binary_search(&lock).is_err() {
+                ReviewStore::clean_orphan_lock(&lock, false)?;
+            }
+        }
+        paths.push(path.clone());
+    }
+    Ok(if dry_run {
+        json!({"would_remove": paths})
+    } else {
+        json!({"removed": paths})
+    })
 }
 
 /// Execute already separated `hx review ...` arguments and return JSON.
@@ -475,6 +610,8 @@ fn execute_command(args: Arguments) -> Result<Value> {
                 Ok(json!({ "source": args.source, "review": store.session(&id) }))
             })
         }
+        "status" => status(&args),
+        "clean" => clean(&args),
         "list" => list(&args),
         "add" => add(&args),
         "reply" | "edit" | "resolve" | "reopen" | "remove" => {

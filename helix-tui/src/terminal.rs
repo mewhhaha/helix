@@ -79,6 +79,7 @@ where
     /// Set to request a full clear. The erase is deferred to the next `flush` so it is emitted
     /// inside the same synchronized-output frame as the repaint to avoid painting blank frames
     force_clear: bool,
+    cursor_image_present: bool,
 }
 
 /// Default terminal size: 80 columns, 24 lines
@@ -120,6 +121,7 @@ where
             cursor_kind: CursorKind::Block,
             viewport: options.viewport,
             force_clear: false,
+            cursor_image_present: false,
         })
     }
 
@@ -128,10 +130,12 @@ where
     }
 
     pub fn reconfigure(&mut self, config: Config) -> io::Result<()> {
+        self.cursor_image_present = false;
         self.backend.reconfigure(config)
     }
 
     pub fn restore(&mut self) -> io::Result<()> {
+        self.cursor_image_present = false;
         self.backend.restore()
     }
 
@@ -159,6 +163,7 @@ where
     /// current backend for drawing.
     pub fn flush(&mut self) -> io::Result<()> {
         if self.force_clear {
+            self.cursor_image_present = false;
             self.backend.clear()?;
             self.force_clear = false;
         }
@@ -253,6 +258,12 @@ where
                 self.backend.prepare_cursor_animation(animation)?;
             }
         }
+        let present = match &update {
+            CursorGraphicsUpdate::Image(image) => image.is_some(),
+            CursorGraphicsUpdate::Animation(_) => true,
+            CursorGraphicsUpdate::Unchanged => !self.cursor_graphics_invalidated(),
+        };
+        self.cursor_image_present = false;
         // One synchronized frame for the whole draw
         self.synchronized(|terminal| {
             terminal.flush()?;
@@ -276,6 +287,8 @@ where
                 kind => terminal.show_cursor(kind),
             }
         })?;
+
+        self.cursor_image_present = present;
 
         // Swap buffers
         self.buffers[1 - self.current].reset();
@@ -302,11 +315,14 @@ where
         image: Option<&CursorImage<'_>>,
         metrics: WindowMetrics,
     ) -> io::Result<()> {
+        self.cursor_image_present = false;
         self.synchronized(|terminal| {
             terminal
                 .backend
                 .draw_cursor_graphics_with_metrics(image, metrics)
-        })
+        })?;
+        self.cursor_image_present = image.is_some();
+        Ok(())
     }
 
     fn synchronized(&mut self, draw: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
@@ -352,7 +368,7 @@ where
 
     /// A full erase removes image placements as well as text.
     pub fn cursor_graphics_invalidated(&self) -> bool {
-        self.force_clear
+        self.force_clear || !self.cursor_image_present
     }
 
     /// Queries the real size of the backend.

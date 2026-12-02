@@ -442,18 +442,15 @@ impl View {
             pos,
             &text_fmt,
             &annotations,
-            viewport.height as usize,
+            view_offset.vertical_offset + viewport.height as usize,
         )
         .ok()?
         .0;
-        if pos.row < view_offset.vertical_offset {
+        pos.row = pos.row.checked_sub(view_offset.vertical_offset)?;
+        pos.col = pos.col.checked_sub(view_offset.horizontal_offset)?;
+        if pos.row >= viewport.height as usize || pos.col >= viewport.width as usize {
             return None;
         }
-        pos.row -= view_offset.vertical_offset;
-        if pos.row >= viewport.height as usize {
-            return None;
-        }
-        pos.col = pos.col.saturating_sub(view_offset.horizontal_offset);
 
         Some(pos)
     }
@@ -758,6 +755,95 @@ mod tests {
 
     use crate::document::Document;
     use crate::editor::{Config, GutterConfig, GutterLineNumbersConfig, GutterType};
+
+    #[test]
+    fn screen_coords_respect_pane_edges() {
+        let mut view = View::new(DocumentId::default(), Vec::<GutterType>::new().into());
+        view.area = Rect::new(5, 2, 4, 3);
+        let mut doc = Document::from(
+            Rope::from_str("abcdefgh\nabcdefgh\nabcdefgh"),
+            None,
+            Arc::new(ArcSwap::from_pointee(Config::default())),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        doc.ensure_view_init(view.id);
+        doc.set_view_offset(
+            view.id,
+            ViewPosition {
+                horizontal_offset: 2,
+                ..ViewPosition::default()
+            },
+        );
+        let text = doc.text().slice(..);
+        for (pos, expected) in [
+            (1, None),
+            (2, Some(Position::new(0, 0))),
+            (5, Some(Position::new(0, 3))),
+            (6, None),
+            (11, Some(Position::new(1, 0))),
+            (20, None),
+        ] {
+            assert_eq!(
+                view.screen_coords_at_pos(&doc, text, pos),
+                expected,
+                "{pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_coords_allow_visible_rows_below_a_diagnostic_scroll_offset() {
+        use crate::annotations::diagnostics::DiagnosticFilter;
+        use helix_core::diagnostic::{DiagnosticProvider, LanguageServerId, Range, Severity};
+        use helix_core::Diagnostic;
+
+        let mut config = Config::default();
+        config.inline_diagnostics.other_lines = DiagnosticFilter::Enable(Severity::Warning);
+        let mut view = View::new(DocumentId::default(), Vec::<GutterType>::new().into());
+        view.area = Rect::new(0, 0, 60, 3);
+        let mut doc = Document::from(
+            Rope::from_str("a\nb\nc\n"),
+            None,
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        doc.ensure_view_init(view.id);
+        doc.replace_diagnostics(
+            [Diagnostic {
+                range: Range { start: 0, end: 1 },
+                starts_at_word: false,
+                ends_at_word: false,
+                zero_width: false,
+                line: 0,
+                message: "one\ntwo\nthree".into(),
+                severity: Some(Severity::Warning),
+                code: None,
+                provider: DiagnosticProvider::Lsp {
+                    server_id: LanguageServerId::default(),
+                    identifier: None,
+                },
+                tags: Vec::new(),
+                source: None,
+                data: None,
+            }],
+            &[],
+            None,
+        );
+        doc.set_view_offset(
+            view.id,
+            ViewPosition {
+                vertical_offset: 3,
+                ..ViewPosition::default()
+            },
+        );
+        let text = doc.text().slice(..);
+        assert_eq!(view.screen_coords_at_pos(&doc, text, 0), None);
+        assert_eq!(
+            view.screen_coords_at_pos(&doc, text, 2),
+            Some(Position::new(1, 0))
+        );
+        assert_eq!(view.screen_coords_at_pos(&doc, text, 4), None);
+    }
 
     #[test]
     fn test_text_pos_at_screen_coords() {

@@ -450,3 +450,116 @@ fn highly_repetitive_changed_selections_can_remain_detached() {
     let shifted = Rope::from(format!("{}{original}", "a".repeat(32768)));
     assert!(anchor.locate(shifted.slice(..)).is_none());
 }
+
+#[test]
+fn base_hash_and_missing_blob_are_reported_independently_of_head() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path();
+    let source = repo.join("file");
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(&source, "old\n")?;
+    git(repo, &["add", "file"]);
+    git(repo, &["commit", "-m", "base"]);
+    std::fs::write(&source, "new\n")?;
+    let review = run(&source, "start", &[])?;
+    let id = review["review"]["id"].as_str().unwrap();
+    let sidecar = anchor::sidecar_path(&source);
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&sidecar)?)?;
+    let add_base = || {
+        run(
+            &source,
+            "add",
+            &["--side", "base", "--line", "1", "--body", "old"],
+        )
+    };
+    data["reviews"][0]["snapshot"]["base_content_hash"] = json!("wrong");
+    std::fs::write(&sidecar, serde_json::to_vec(&data)?)?;
+    assert!(add_base()
+        .unwrap_err()
+        .to_string()
+        .contains("re-run hx review start"));
+    data["reviews"][0]["snapshot"]
+        .as_object_mut()
+        .unwrap()
+        .remove("base_content_hash");
+    std::fs::write(&sidecar, serde_json::to_vec(&data)?)?;
+    add_base()?;
+
+    let blob = git(repo, &["rev-parse", "HEAD:file"]);
+    std::fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..]))?;
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    run(
+        &source,
+        "add",
+        &["--expected-head", &head, "--line", "1", "--body", "new"],
+    )?;
+    let list = run(&source, "list", &[])?;
+    assert_eq!(list["threads"][0]["status"], "base_unavailable");
+    assert_eq!(list["threads"][1]["status"], "open");
+    assert!(!list["base_errors"][id].as_str().unwrap().is_empty());
+    run(&source, "resolve", &["--thread", "1"])?;
+    assert_eq!(
+        run(&source, "list", &[])?["threads"][0]["status"],
+        "resolved"
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_commands_count_threads_and_clean_only_eligible_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path();
+    let args = Arguments::parse(["clean", "--dry-run"].map(String::from).into_iter())?.unwrap();
+    assert_eq!(args.source, helix_stdx::path::canonicalize("."));
+    assert!(Arguments::parse(["status"].map(String::from).into_iter())?
+        .unwrap()
+        .source
+        .is_dir());
+    assert!(run(repo, "list", &[]).is_err());
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["commit", "--allow-empty", "-m", "initial"]);
+    std::fs::create_dir(repo.join("nested"))?;
+    std::fs::create_dir(repo.join("target"))?;
+    for ignored in ["target", ".git"] {
+        std::fs::write(repo.join(ignored).join("bad.review.json"), "invalid")?;
+    }
+    for name in ["empty", "open", "nested/done"] {
+        let source = repo.join(name);
+        std::fs::write(&source, "line\n")?;
+        run(&source, "start", &[])?;
+        if name != "empty" {
+            run(&source, "add", &["--line", "1", "--body", "note"])?;
+        }
+        if name == "nested/done" {
+            run(&source, "resolve", &["--thread", "1"])?;
+        }
+    }
+    let orphan = repo.join("nested/orphan.review.json.lock");
+    std::fs::write(&orphan, "")?;
+    let status = run(repo, "status", &["--all"])?;
+    assert_eq!(
+        status["totals"],
+        json!({
+            "file_count": 3, "review_count": 3, "thread_count": 2, "open_threads": 1, "resolved_threads": 1
+        })
+    );
+    assert_eq!(status["files"][0]["source"], json!(repo.join("empty")));
+    assert_eq!(status["files"][0]["review_count"], 1);
+    assert_eq!(status["files"][0]["thread_count"], 0);
+    let preview = run(repo, "clean", &["--dry-run"])?;
+    assert!(orphan.exists());
+    assert!(anchor::sidecar_path(&repo.join("empty")).exists());
+    assert_eq!(preview["would_remove"], run(repo, "clean", &[])?["removed"]);
+    assert!(!orphan.exists());
+    assert!(!anchor::sidecar_path(&repo.join("empty")).exists());
+    assert!(anchor::sidecar_path(&repo.join("nested/done")).exists());
+    let preview = run(repo, "clean", &["--resolved", "--dry-run"])?;
+    assert_eq!(
+        preview["would_remove"],
+        run(repo, "clean", &["--resolved"])?["removed"]
+    );
+    assert!(!anchor::sidecar_path(&repo.join("nested/done")).exists());
+    assert!(anchor::sidecar_path(&repo.join("open")).exists());
+    assert_eq!(run(repo, "status", &[])?["totals"]["file_count"], 1);
+    Ok(())
+}

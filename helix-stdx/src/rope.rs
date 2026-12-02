@@ -491,6 +491,7 @@ impl<'a> RopeSliceExt<'a> for RopeSlice<'a> {
             text: self,
             chunks,
             current_chunk,
+            chunks_after_current: !current_chunk.is_empty(),
             chunk_byte_idx,
             cursor: GraphemeCursor::new(byte_idx, self.len_bytes(), true),
             is_reversed: false,
@@ -600,6 +601,8 @@ pub struct RopeGraphemes<'a> {
     text: RopeSlice<'a>,
     chunks: Chunks<'a>,
     current_chunk: &'a str,
+    /// Ropey's bidirectional cursor sits on either side of the loaded chunk.
+    chunks_after_current: bool,
     /// Byte index of the start of the current chunk.
     chunk_byte_idx: usize,
     cursor: GraphemeCursor,
@@ -647,6 +650,39 @@ impl<'a> RopeGraphemes<'a> {
         self
     }
 
+    /// Consume up to `limit` complete, single-cell printable ASCII graphemes
+    /// in the current chunk on long forward seeks. May return an empty run.
+    /// Only consume a byte when the following byte is also printable ASCII.
+    /// The last byte in this chunk may combine with a mark in the next chunk.
+    pub fn take_ascii_run(&mut self, limit: usize) -> &'a [u8] {
+        if limit < 32 || self.is_reversed {
+            return &[];
+        }
+        let pos = self.cursor.cur_cursor();
+        let bytes = &self.current_chunk.as_bytes()[pos - self.chunk_byte_idx..];
+        let probe = &bytes[..bytes.len().min(limit.saturating_add(1))];
+        let printable_ascii = |b: &u8| (b' '..=b'~').contains(b);
+        if !probe.first().is_some_and(printable_ascii) {
+            return &[];
+        }
+        // A fixed-size reduction lets the compiler check a whole block with SIMD.
+        let mut offset = 0;
+        for block in probe.chunks_exact(32) {
+            if !block.iter().fold(true, |all, b| all & printable_ascii(b)) {
+                break;
+            }
+            offset += block.len();
+        }
+        let printable = probe[offset..]
+            .iter()
+            .position(|b| !printable_ascii(b))
+            .map(|n| offset + n)
+            .unwrap_or(probe.len());
+        let count = printable.saturating_sub(1);
+        self.cursor.set_cursor(pos + count);
+        &bytes[..count]
+    }
+
     fn next_impl(&mut self) -> Option<RopeSlice<'a>> {
         let a = self.cursor.cur_cursor();
         let b;
@@ -661,8 +697,12 @@ impl<'a> RopeGraphemes<'a> {
                     break;
                 }
                 Err(GraphemeIncomplete::NextChunk) => {
+                    if !self.chunks_after_current {
+                        self.chunks.next();
+                    }
                     self.chunk_byte_idx += self.current_chunk.len();
                     self.current_chunk = self.chunks.next().unwrap_or("");
+                    self.chunks_after_current = !self.current_chunk.is_empty();
                 }
                 Err(GraphemeIncomplete::PreContext(idx)) => {
                     let (chunk, byte_idx, _, _) = self.text.chunk_at_byte(idx.saturating_sub(1));
@@ -695,8 +735,12 @@ impl<'a> RopeGraphemes<'a> {
                     break;
                 }
                 Err(GraphemeIncomplete::PrevChunk) => {
+                    if self.chunks_after_current {
+                        self.chunks.prev();
+                    }
                     self.current_chunk = self.chunks.prev().unwrap_or("");
                     self.chunk_byte_idx -= self.current_chunk.len();
+                    self.chunks_after_current = false;
                 }
                 Err(GraphemeIncomplete::PreContext(idx)) => {
                     let (chunk, byte_idx, _, _) = self.text.chunk_at_byte(idx.saturating_sub(1));
@@ -791,6 +835,64 @@ mod tests {
     use ropey::RopeSlice;
 
     use crate::rope::RopeSliceExt;
+
+    #[test]
+    fn change_grapheme_direction_across_unequal_chunks() {
+        let source: String = ('a'..='z').cycle().take(1235).collect();
+        let rope = ropey::Rope::from_str(&source);
+        let text = rope.slice(..);
+        let seam = text.chunks().next().unwrap().len();
+        assert!(seam > 64 && seam < source.len() - 64);
+        for start in [seam, text.len_bytes()] {
+            let mut iter = text.graphemes_at(start);
+            let mut pos = start;
+            while pos > seam - 2 {
+                pos -= 1;
+                assert_eq!(iter.prev().unwrap(), &source[pos..pos + 1]);
+            }
+            while pos < seam + 1 {
+                assert_eq!(iter.next().unwrap(), &source[pos..pos + 1]);
+                pos += 1;
+            }
+            assert!(iter.take_ascii_run(31).is_empty());
+            assert_eq!(iter.take_ascii_run(32), &source.as_bytes()[pos..pos + 32]);
+        }
+        assert!(text
+            .graphemes_at(text.len_bytes())
+            .take_ascii_run(usize::MAX)
+            .is_empty());
+    }
+
+    #[test]
+    fn bulk_ascii_stops_before_a_combining_mark_in_any_lane() {
+        for base in 1..=65 {
+            let source = format!("{}e\u{301}{}", "x".repeat(base), "y".repeat(64));
+            let mut iter = RopeSlice::from(source.as_str()).graphemes();
+            assert_eq!(iter.take_ascii_run(usize::MAX).len(), base);
+            assert_eq!(iter.next().unwrap(), "e\u{301}");
+        }
+    }
+
+    #[test]
+    fn bulk_ascii_leaves_combining_graphemes_intact_at_chunk_edges() {
+        let mut source = "x".repeat(8192);
+        let seam = ropey::Rope::from_str(&source)
+            .chunks()
+            .next()
+            .unwrap()
+            .len();
+        source.replace_range(seam..seam + 2, "\u{301}");
+        let rope = ropey::Rope::from_str(&source);
+        let text = rope.slice(..);
+        assert_eq!(text.chunks().next().unwrap().len(), seam);
+        let mut iter = text.graphemes();
+        assert_eq!(iter.take_ascii_run(32), &[b'x'; 32]);
+        assert_eq!(iter.take_ascii_run(usize::MAX).len(), seam - 33);
+        assert_eq!(iter.next().unwrap(), "x\u{301}");
+        iter.reverse();
+        assert!(iter.take_ascii_run(64).is_empty());
+        assert_eq!(iter.next().unwrap(), "x\u{301}");
+    }
 
     #[test]
     fn starts_with() {

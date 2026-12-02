@@ -3,10 +3,11 @@ use std::sync::Arc;
 use helix_core::{Rope, RopeSlice};
 use imara_diff::{IndentHeuristic, IndentLevel, InternedInput};
 use parking_lot::RwLock;
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout_at, Duration, Instant};
 
-use crate::diff::{DiffInner, Event, ALGORITHM, DIFF_DEBOUNCE_TIME_ASYNC, DIFF_DEBOUNCE_TIME_SYNC};
+use crate::diff::{
+    DiffInner, Mailbox, Pending, ALGORITHM, DIFF_DEBOUNCE_TIME_ASYNC, DIFF_DEBOUNCE_TIME_SYNC,
+};
 
 use super::line_cache::InternedRopeLines;
 
@@ -14,12 +15,12 @@ use super::line_cache::InternedRopeLines;
 mod test;
 
 pub(super) struct DiffWorker {
-    pub channel: UnboundedReceiver<Event>,
+    pub mailbox: Arc<Mailbox>,
     pub diff: Arc<RwLock<DiffInner>>,
 }
 
 impl DiffWorker {
-    pub async fn run(mut self, diff_base: Rope, doc: Rope) {
+    pub async fn run(self, diff_base: Rope, doc: Rope) {
         let (mut interner, mut diff) = helix_event::spawn_cpu(move || {
             let interner = InternedRopeLines::new(diff_base, doc);
             let mut diff = imara_diff::Diff::default();
@@ -30,28 +31,13 @@ impl DiffWorker {
         })
         .await;
         self.apply_hunks(&interner, &diff);
-        while let Some(first) = self.channel.recv().await {
-            let mut base = None;
-            let mut doc = None;
-            let mut lock = None;
-            let mut event = first;
-            loop {
-                if event.is_base {
-                    base = Some(event.text);
-                } else {
-                    doc = Some(event.text);
-                }
-                lock = lock.or(event.render_lock);
-                let debounce = if lock.is_some() {
-                    DIFF_DEBOUNCE_TIME_SYNC
-                } else {
-                    DIFF_DEBOUNCE_TIME_ASYNC
-                };
-                match timeout(Duration::from_millis(debounce), self.channel.recv()).await {
-                    Ok(Some(next)) => event = next,
-                    _ => break,
-                }
-            }
+        while let Some(Pending {
+            base,
+            doc,
+            render_lock,
+            ..
+        }) = self.next_update().await
+        {
             (interner, diff) = helix_event::spawn_cpu(move || {
                 if let Some(base) = base {
                     interner.update_diff_base(base, doc);
@@ -67,7 +53,46 @@ impl DiffWorker {
             })
             .await;
             self.apply_hunks(&interner, &diff);
-            drop(lock);
+            drop(render_lock);
+        }
+    }
+
+    async fn next_update(&self) -> Option<Pending> {
+        let ready = Instant::now();
+        loop {
+            let deadline = {
+                let mut pending = self.mailbox.pending.lock();
+                if let Some(updated) = pending.updated {
+                    let delay = if pending.render_lock.is_some() {
+                        DIFF_DEBOUNCE_TIME_SYNC
+                    } else {
+                        DIFF_DEBOUNCE_TIME_ASYNC
+                    };
+                    let deadline = ready.max(updated) + Duration::from_millis(delay);
+                    if pending.closed || deadline <= Instant::now() {
+                        // Drain the final update on shutdown before releasing its render guard.
+                        let closed = pending.closed;
+                        return Some(std::mem::replace(
+                            &mut *pending,
+                            Pending {
+                                closed,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    Some(deadline)
+                } else if pending.closed {
+                    return None;
+                } else {
+                    None
+                }
+            };
+            let changed = self.mailbox.changed.notified();
+            if let Some(deadline) = deadline {
+                let _ = timeout_at(deadline, changed).await;
+            } else {
+                changed.await;
+            }
         }
     }
 

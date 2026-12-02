@@ -140,6 +140,8 @@ impl Animation {
 /// State is four corners plus one reusable, bounded RGBA allocation.
 #[derive(Debug)]
 pub(crate) struct CursorGraphics<I> {
+    /// Color of the presented opaque frame (or a clip ending in that frame).
+    pub(crate) settled_color: Option<Color>,
     last: Option<Observation<I>>,
     animation: Option<Animation>,
     rgba: Vec<u8>,
@@ -148,6 +150,7 @@ pub(crate) struct CursorGraphics<I> {
 impl<I> Default for CursorGraphics<I> {
     fn default() -> Self {
         Self {
+            settled_color: None,
             last: None,
             animation: None,
             rgba: Vec::new(),
@@ -163,6 +166,7 @@ impl<I: Eq> CursorGraphics<I> {
 
     /// Stop painting while retaining the observed cursor as the next origin.
     pub(crate) fn pause(&mut self) {
+        self.settled_color = None;
         self.animation = None;
         self.rgba.clear();
     }

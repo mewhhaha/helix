@@ -1,6 +1,9 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
-use helix_core::{self as core, chars::char_is_word, completion::CompletionProvider, movement};
+use helix_core::{
+    self as core, chars::char_is_word, completion::CompletionProvider, movement, Rope, RopeSlice,
+    Selection,
+};
 use helix_event::TaskHandle;
 use helix_stdx::rope::RopeSliceExt as _;
 use helix_view::{
@@ -11,6 +14,43 @@ use super::{
     request::TriggerKind, CompletionItem, CompletionItems, CompletionResponse, Trigger,
     WordCompletionItem, WordEditContext,
 };
+
+impl WordEditContext {
+    pub fn new(rope: Rope, selection: &Selection) -> Self {
+        let text = rope.slice(..);
+        let primary_edit = word_edit(text, selection.primary().cursor(text));
+        let mut edits: Vec<Range<usize>> = Vec::with_capacity(selection.len());
+        for (index, range) in selection.iter().enumerate() {
+            if index == selection.primary_index() {
+                continue;
+            }
+            let edit = word_edit(text, range.cursor(text));
+            // Cursors are in document order. Once the primary is accounted for,
+            // only the last retained edit can overlap this cursor's prefix.
+            if (edit.start <= primary_edit.end && primary_edit.start <= edit.end)
+                || edits.last().is_some_and(|last| edit.start <= last.end)
+            {
+                continue;
+            }
+            edits.push(edit);
+        }
+        edits.push(primary_edit);
+        edits.sort_unstable_by_key(|edit| edit.start);
+        Self { rope, edits }
+    }
+}
+
+fn word_edit(text: RopeSlice, cursor: usize) -> Range<usize> {
+    if cursor == 0 || text.char(cursor - 1).is_whitespace() {
+        return cursor..cursor;
+    }
+    let start = movement::move_prev_word_start(text, core::Range::point(cursor), 1).head;
+    if text.get_char(start).is_some_and(char_is_word) {
+        start..cursor
+    } else {
+        cursor..cursor
+    }
+}
 
 pub(super) fn completion(
     editor: &Editor,
@@ -54,16 +94,6 @@ pub(super) fn completion(
     }
 
     let typed_word_range = cursor.head..pos;
-    let typed_word = text.slice(typed_word_range.clone());
-    let edit_diff = if typed_word
-        .char(typed_word.len_chars().saturating_sub(1))
-        .is_whitespace()
-    {
-        0
-    } else {
-        typed_word.len_chars()
-    };
-
     if handle.is_canceled() {
         return None;
     }
@@ -72,11 +102,7 @@ pub(super) fn completion(
         let text = rope.slice(..);
         let typed_word: Cow<_> = text.slice(typed_word_range).into();
         let typed_word = typed_word.into_owned();
-        let context = Arc::new(WordEditContext {
-            rope,
-            selection,
-            edit_diff,
-        });
+        let context = Arc::new(WordEditContext::new(rope, &selection));
         let items = word_index
             .matches_cancelable(&typed_word, &handle)
             .into_iter()
@@ -122,5 +148,34 @@ pub(super) fn retain_valid_completions(
         .is_some_and(|ch| ch.is_whitespace())
     {
         items.retain(|item| item.provider() != CompletionProvider::Word);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_word_prefixes_keep_the_primary_edit() {
+        let selection =
+            Selection::new(vec![core::Range::point(2), core::Range::point(4)].into(), 0);
+        let context = WordEditContext::new(Rope::from_str("prin\n"), &selection);
+        assert_eq!(context.edits.len(), 1);
+        assert_eq!(context.edits[0], 0..2);
+    }
+
+    #[test]
+    fn word_edits_preserve_whitespace_and_punctuation_before_cursors() {
+        let selection = Selection::new(
+            vec![
+                core::Range::point(2),
+                core::Range::point(6),
+                core::Range::point(10),
+            ]
+            .into(),
+            0,
+        );
+        let context = WordEditContext::new(Rope::from_str("éx\nhi \nhi.\n"), &selection);
+        assert_eq!(context.edits, [0..2, 6..6, 10..10]);
     }
 }

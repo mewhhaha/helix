@@ -42,6 +42,20 @@ pub fn get_diff_base(file: &Path, trust_full: bool) -> Result<Vec<u8>> {
     get_diff_base_from_repo(&repo, &head, &file, None, false)
 }
 
+pub fn get_head_commit(
+    file: &Path,
+    trust_full: bool,
+    cancel: &helix_event::TaskHandle,
+) -> Result<String> {
+    if cancel.is_canceled() {
+        bail!("Git review canceled");
+    }
+    let file = gix::path::realpath(file).context("resolve symlinks")?;
+    let repo = open_repo(get_repo_dir(&file)?, trust_full)?.to_thread_local();
+    let head = repo.head_commit()?;
+    Ok(head.id.to_string())
+}
+
 pub fn get_review_base(
     file: &Path,
     reference: &str,

@@ -225,6 +225,89 @@ fn layout(formatter: DocumentFormatter<'_>) -> Vec<(String, bool, usize, usize, 
 }
 
 #[test]
+fn bulk_coordinates_and_resumed_indentation_match_grapheme_traversal() {
+    use super::FormatterCache;
+    use crate::{coords_at_pos, visual_offset_from_block, GraphemePositionCache, Rope};
+    use std::sync::Arc;
+
+    let source = format!(
+        "{}{}\te\u{301}界{}\r\nend",
+        " ".repeat(1500),
+        "a".repeat(3000),
+        "b".repeat(2000)
+    );
+    let rope = Rope::from_str(&source);
+    let text = rope.slice(..);
+    let annotations = TextAnnotations::default();
+    let mut format = TextFormat::new_test(false);
+    let expected = layout(DocumentFormatter::new_at_prev_checkpoint(
+        text,
+        &format,
+        &annotations,
+        0,
+    ));
+    format.checkpoint_cache = Some(Arc::new(FormatterCache::default()));
+    let raw = GraphemePositionCache::default();
+    for pos in [
+        6504,
+        1000,
+        4499,
+        4500,
+        4501,
+        4502,
+        4503,
+        6505,
+        6506,
+        text.len_chars(),
+    ] {
+        let i = expected.partition_point(|g| g.2 <= pos) - 1;
+        assert_eq!(
+            visual_offset_from_block(text, 0, pos, &format, &annotations).0,
+            expected[i].4
+        );
+        assert_eq!(raw.coords_at_pos(text, pos), coords_at_pos(text, pos));
+    }
+    // Rendering supplies a highlight after cursor measurement populated the cache.
+    format.wrap_indicator_highlight = Some(crate::syntax::Highlight::new(2));
+    format.viewport_width += 10;
+    format.max_wrap += 1;
+    format.max_indent_retain += 1;
+    format.wrap_indicator = "->".into();
+    format.soft_wrap_at_text_width = true;
+    let resumed = DocumentFormatter::new_at_prev_checkpoint(text, &format, &annotations, 6000);
+    assert!(resumed.next_char_pos() > 1500);
+    assert_eq!(resumed.rendered_indent(), Some(1500));
+    let start = expected.partition_point(|g| g.2 < resumed.next_char_pos());
+    assert_eq!(layout(resumed), expected[start..]);
+}
+
+#[test]
+fn bulk_indentation_matches_controls_after_a_long_space_prefix() {
+    use super::FormatterCache;
+    use crate::{visual_offset_from_block, RopeSlice};
+    use std::sync::Arc;
+
+    for control in ['\0', '\x1b', '\x7f', '\x0b', '\x0c'] {
+        let source = format!("{}{control}{}", " ".repeat(1500), "x".repeat(3000));
+        let text = RopeSlice::from(source.as_str());
+        let annotations = TextAnnotations::default();
+        let mut format = TextFormat::new_test(false);
+        let mut ordinary =
+            DocumentFormatter::new_at_prev_checkpoint(text, &format, &annotations, 0);
+        while ordinary.next_char_pos() < 4000 {
+            ordinary.next().unwrap();
+        }
+        let expected_indent = ordinary.rendered_indent();
+        drop(ordinary);
+        format.checkpoint_cache = Some(Arc::new(FormatterCache::default()));
+        visual_offset_from_block(text, 0, 4100, &format, &annotations);
+        let resumed = DocumentFormatter::new_at_prev_checkpoint(text, &format, &annotations, 4000);
+        assert!(resumed.next_char_pos() > 1500);
+        assert_eq!(resumed.rendered_indent(), expected_indent, "{control:?}");
+    }
+}
+
+#[test]
 fn cached_unicode_wrapping_and_position_queries_match_full_traversal() {
     use super::FormatterCache;
     use crate::position::char_idx_at_visual_block_offset;

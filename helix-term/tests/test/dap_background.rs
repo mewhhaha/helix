@@ -53,12 +53,18 @@ fn event(name: &str, body: Value) -> Payload {
     serde_json::from_value(json!({"type":"event", "event":name, "body":body})).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn stopped_events_remain_responsive_and_pending_resume_cannot_replace_new_stop(
-) -> anyhow::Result<()> {
+type AdapterRequest = (Value, Arc<Mutex<OwnedWriteHalf>>);
+type RequestStream = tokio::sync::mpsc::UnboundedReceiver<AdapterRequest>;
+
+async fn test_adapter() -> anyhow::Result<(
+    helix_term::application::Application,
+    helix_dap::registry::DebugAdapterId,
+    RequestStream,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (requests_tx, requests) = tokio::sync::mpsc::unbounded_channel();
     let adapter = tokio::spawn(async move {
         let (stream, _) = listener.accept().await?;
         let (reader, writer) = stream.into_split();
@@ -67,7 +73,12 @@ async fn stopped_events_remain_responsive_and_pending_resume_cannot_replace_new_
         loop {
             let request = read_request(&mut reader).await?;
             if request["command"] == "initialize" {
-                reply(&writer, &request, json!({})).await?;
+                reply(
+                    &writer,
+                    &request,
+                    json!({"supportsConfigurationDoneRequest":true}),
+                )
+                .await?;
             } else if requests_tx.send((request, writer.clone())).is_err() {
                 break;
             }
@@ -89,6 +100,13 @@ async fn stopped_events_remain_responsive_and_pending_resume_cannot_replace_new_
         .debug_adapters
         .start_client(Some(address), &config, false)?;
     app.editor.debug_adapters.set_active_client(id);
+    Ok((app, id, requests, adapter))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_events_remain_responsive_and_pending_resume_cannot_replace_new_stop(
+) -> anyhow::Result<()> {
+    let (mut app, id, mut requests, adapter) = test_adapter().await?;
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
@@ -173,6 +191,134 @@ async fn stopped_events_remain_responsive_and_pending_resume_cannot_replace_new_
     assert_eq!(client.active_frame, Some(0));
     assert!(!client.stack_frames.contains_key(&thread_id(7)));
     assert_eq!(client.stack_frames[&thread_id(9)][0].name, "current");
+    adapter.abort();
+    Ok(())
+}
+
+async fn next_request(
+    app: &mut helix_term::application::Application,
+    requests: &mut RequestStream,
+) -> anyhow::Result<AdapterRequest> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                request = requests.recv() => return request.ok_or_else(|| anyhow::anyhow!("adapter closed")),
+                event = app.editor.wait_event() => { app.handle_editor_event(event).await; }
+            }
+        }
+    }).await?
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn breakpoint_updates_coalesce_and_configuration_waits_for_every_path() -> anyhow::Result<()>
+{
+    use helix_view::editor::Breakpoint;
+    use std::path::PathBuf;
+    let (mut app, id, mut requests, adapter) = test_adapter().await?;
+    let path = PathBuf::from("first.rs");
+    let other_path = PathBuf::from("second.rs");
+    for path in [&path, &other_path] {
+        app.editor.breakpoints.insert(
+            path.clone(),
+            vec![Breakpoint {
+                line: 2,
+                ..Default::default()
+            }],
+        );
+    }
+    let started = tokio::time::Instant::now();
+    assert!(
+        app.editor
+            .handle_debugger_message(id, event("initialized", Value::Null))
+            .await
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "initialization waited on an adapter reply"
+    );
+    let mut first = next_request(&mut app, &mut requests).await?;
+    let mut other = next_request(&mut app, &mut requests).await?;
+    if first.0["arguments"]["source"]["path"] != "first.rs" {
+        std::mem::swap(&mut first, &mut other);
+    }
+    assert_eq!(first.0["command"], "setBreakpoints");
+    assert_eq!(other.0["arguments"]["source"]["path"], "second.rs");
+
+    // Remove, then add a different breakpoint while the adapter still holds the first set.
+    app.editor.breakpoints.get_mut(&path).unwrap().clear();
+    app.editor.sync_breakpoints(id, path.clone())?;
+    app.editor
+        .breakpoints
+        .get_mut(&path)
+        .unwrap()
+        .push(Breakpoint {
+            line: 8,
+            ..Default::default()
+        });
+    app.editor.sync_breakpoints(id, path.clone())?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), requests.recv())
+            .await
+            .is_err()
+    );
+    reply(
+        &first.1,
+        &first.0,
+        json!({"breakpoints":[{"line":4,"id":1,"verified":true}]}),
+    )
+    .await?;
+    let latest = next_request(&mut app, &mut requests).await?;
+    assert_eq!(latest.0["command"], "setBreakpoints");
+    assert_eq!(latest.0["arguments"]["breakpoints"], json!([{"line":9}]));
+    assert_eq!(app.editor.breakpoints[&path][0].id, None);
+    reply(
+        &latest.1,
+        &latest.0,
+        json!({"breakpoints":[{"id":2,"verified":true,"message":"bound","line":11,"column":3}]}),
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app.editor.breakpoints[&path][0].id != Some(2) {
+            let event = app.editor.wait_event().await;
+            app.handle_editor_event(event).await;
+        }
+    })
+    .await?;
+    let point = &app.editor.breakpoints[&path][0];
+    assert!(point.verified);
+    assert_eq!(
+        (point.line, point.column, point.message.as_deref()),
+        (10, Some(3), Some("bound"))
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), requests.recv())
+            .await
+            .is_err()
+    );
+    reply(
+        &other.1,
+        &other.0,
+        json!({"breakpoints":[{"verified":true}]}),
+    )
+    .await?;
+    let done = next_request(&mut app, &mut requests).await?;
+    assert_eq!(done.0["command"], "configurationDone");
+    reply(&done.1, &done.0, json!({})).await?;
+    adapter.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_breakpoint_configuration_finishes_immediately() -> anyhow::Result<()> {
+    let (mut app, id, mut requests, adapter) = test_adapter().await?;
+    assert!(
+        app.editor
+            .handle_debugger_message(id, event("initialized", Value::Null))
+            .await
+    );
+    let done = next_request(&mut app, &mut requests).await?;
+    assert_eq!(done.0["command"], "configurationDone");
+    reply(&done.1, &done.0, json!({})).await?;
     adapter.abort();
     Ok(())
 }

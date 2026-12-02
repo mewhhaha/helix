@@ -7,13 +7,18 @@ use std::{
     sync::Arc,
 };
 
-use helix_core::{self as core, completion::CompletionProvider, Selection, Transaction};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use helix_core::{self as core, completion::CompletionProvider, Selection};
 use helix_event::TaskHandle;
 use helix_stdx::path::{self, canonicalize, fold_home_dir, get_path_suffix};
 use helix_stdx::Url;
 use helix_view::{document::SavePoint, handlers::completion::ResponseContext, Document};
 
-use crate::handlers::completion::{item::CompletionResponse, CompletionItem, CompletionItems};
+use super::{
+    CompletionItem, CompletionItems, CompletionResponse, PathCompletionItem, PathEditContext,
+};
 
 pub(crate) fn path_completion(
     selection: Selection,
@@ -68,6 +73,11 @@ pub(crate) fn path_completion(
             };
         };
 
+        let context = Arc::new(PathEditContext {
+            rope: text,
+            edits,
+            dir_path,
+        });
         let res: Vec<_> = read_dir
             .filter_map(Result::ok)
             .filter_map(|dir_entry| {
@@ -81,22 +91,12 @@ pub(crate) fn path_completion(
                     return None;
                 }
 
-                let kind = path_kind(&md);
-                let documentation = path_documentation(&md, &dir_path.join(&file_name), kind);
-
-                let transaction = Transaction::change(
-                    &text,
-                    edits
-                        .iter()
-                        .map(|edit| (edit.start, edit.end, Some((&file_name).into()))),
-                );
-
-                Some(CompletionItem::Other(core::CompletionItem {
-                    kind: Cow::Borrowed(kind),
-                    label: file_name.into(),
-                    transaction,
-                    documentation: Some(documentation),
-                    provider: CompletionProvider::Path,
+                Some(CompletionItem::Path(PathCompletionItem {
+                    kind: path_kind(&md),
+                    label: file_name,
+                    context: context.clone(),
+                    #[cfg(unix)]
+                    mode: md.permissions().mode(),
                 }))
             })
             .collect();
@@ -176,13 +176,21 @@ fn source_filename_len(path: &str) -> usize {
     path[filename_start..].chars().count()
 }
 
+impl PathCompletionItem {
+    pub fn documentation(&self) -> String {
+        path_documentation(
+            &self.context.dir_path.join(&self.label),
+            self.kind,
+            #[cfg(unix)]
+            self.mode,
+        )
+    }
+}
+
 #[cfg(unix)]
-fn path_documentation(md: &fs::Metadata, full_path: &Path, kind: &str) -> String {
+fn path_documentation(full_path: &Path, kind: &str, mode: u32) -> String {
     let full_path = fold_home_dir(canonicalize(full_path));
     let full_path_name = full_path.to_string_lossy();
-
-    use std::os::unix::prelude::PermissionsExt;
-    let mode = md.permissions().mode();
 
     let perms = [
         (libc::S_IRUSR, 'r'),
@@ -214,7 +222,7 @@ fn path_documentation(md: &fs::Metadata, full_path: &Path, kind: &str) -> String
 }
 
 #[cfg(not(unix))]
-fn path_documentation(_md: &fs::Metadata, full_path: &Path, kind: &str) -> String {
+fn path_documentation(full_path: &Path, kind: &str) -> String {
     let full_path = fold_home_dir(canonicalize(full_path));
     let full_path_name = full_path.to_string_lossy();
     format!("type: `{kind}`\nfull path: `{full_path_name}`",)
@@ -261,13 +269,13 @@ mod tests {
     use helix_event::TaskController;
     use helix_view::{editor::Config, View};
 
-    fn complete(
+    fn path_item(
         directory: &Path,
         source: &str,
         cursors: &[usize],
         primary: usize,
         filename: &str,
-    ) -> String {
+    ) -> PathCompletionItem {
         fs::write(directory.join(filename), "").unwrap();
         let config = Config {
             path_completion: true,
@@ -296,15 +304,25 @@ mod tests {
         let CompletionItems::Other(items) = response.items else {
             panic!("expected path completion items");
         };
-        let item = items
+        items
             .into_iter()
-            .find(|item| matches!(item, CompletionItem::Other(item) if item.label == filename))
-            .unwrap();
-        let CompletionItem::Other(item) = item else {
-            unreachable!()
-        };
-        let mut text = doc.text().clone();
-        assert!(item.transaction.apply(&mut text));
+            .find_map(|item| match item {
+                CompletionItem::Path(item) if item.label == filename => Some(item),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn complete(
+        directory: &Path,
+        source: &str,
+        cursors: &[usize],
+        primary: usize,
+        filename: &str,
+    ) -> String {
+        let item = path_item(directory, source, cursors, primary, filename);
+        let mut text = Rope::from_str(source);
+        assert!(item.transaction().apply(&mut text));
         text.to_string()
     }
 
@@ -340,6 +358,29 @@ mod tests {
             complete(dir.path(), "./foo\n", &[3, 5], 1, "foobar"),
             "./foobar\n"
         );
+        assert_eq!(
+            complete(dir.path(), "./foo\n", &[3, 5], 0, "bar"),
+            "./baroo\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn path_documentation_formats_selected_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("foo");
+        #[cfg(unix)]
+        {
+            fs::write(&file, "").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let item = path_item(dir.path(), "./fo\n", &[4], 0, "foo");
+        let path = fold_home_dir(canonicalize(file));
+        let path = path.to_string_lossy();
+        #[cfg(unix)]
+        let expected = format!("type: `file`\npermissions: `[rw-r-----]`\nfull path: `{path}`");
+        #[cfg(not(unix))]
+        let expected = format!("type: `file`\nfull path: `{path}`");
+        assert_eq!(item.documentation(), expected);
     }
 
     #[tokio::test]

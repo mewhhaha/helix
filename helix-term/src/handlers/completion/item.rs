@@ -1,7 +1,7 @@
-use std::mem;
-use std::sync::Arc;
+use std::{mem, ops::Range, path::PathBuf, sync::Arc};
 
 use helix_core::completion::CompletionProvider;
+use helix_core::{Rope, Transaction};
 use helix_lsp::{lsp, LanguageServerId};
 use helix_view::handlers::completion::ResponseContext;
 
@@ -72,15 +72,14 @@ impl LspCompletionItem {
 #[derive(Debug, PartialEq, Clone)]
 pub enum CompletionItem {
     Lsp(LspCompletionItem),
-    Other(helix_core::CompletionItem),
+    Path(PathCompletionItem),
     Word(WordCompletionItem),
 }
 
 #[derive(Debug)]
 pub struct WordEditContext {
-    pub rope: helix_core::Rope,
-    pub selection: helix_core::Selection,
-    pub edit_diff: usize,
+    pub rope: Rope,
+    pub edits: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,17 +95,46 @@ impl PartialEq for WordCompletionItem {
 }
 
 impl WordCompletionItem {
-    pub fn transaction(&self) -> helix_core::Transaction {
-        let context = &self.context;
-        helix_core::Transaction::change_by_selection(&context.rope, &context.selection, |range| {
-            let cursor = range.cursor(context.rope.slice(..));
-            (
-                cursor.saturating_sub(context.edit_diff),
-                cursor,
-                Some(self.label.as_str().into()),
-            )
-        })
+    pub fn transaction(&self) -> Transaction {
+        replacement_transaction(&self.context.rope, &self.context.edits, &self.label)
     }
+}
+
+#[derive(Debug)]
+pub struct PathEditContext {
+    pub rope: Rope,
+    pub edits: Vec<Range<usize>>,
+    pub dir_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct PathCompletionItem {
+    pub label: String,
+    pub kind: &'static str,
+    pub context: Arc<PathEditContext>,
+    #[cfg(unix)]
+    pub mode: u32,
+}
+
+impl PartialEq for PathCompletionItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && Arc::ptr_eq(&self.context, &other.context)
+    }
+}
+
+impl PathCompletionItem {
+    pub fn transaction(&self) -> Transaction {
+        replacement_transaction(&self.context.rope, &self.context.edits, &self.label)
+    }
+}
+
+fn replacement_transaction(rope: &Rope, edits: &[Range<usize>], label: &str) -> Transaction {
+    Transaction::change(
+        rope,
+        edits
+            .iter()
+            .map(|edit| (edit.start, edit.end, Some(label.into()))),
+    )
 }
 
 impl CompletionItem {
@@ -114,7 +142,7 @@ impl CompletionItem {
     pub fn filter_text(&self) -> &str {
         match self {
             CompletionItem::Lsp(item) => item.filter_text(),
-            CompletionItem::Other(item) => &item.label,
+            CompletionItem::Path(item) => &item.label,
             CompletionItem::Word(item) => &item.label,
         }
     }
@@ -129,29 +157,19 @@ impl PartialEq<CompletionItem> for LspCompletionItem {
     }
 }
 
-impl PartialEq<CompletionItem> for helix_core::CompletionItem {
-    fn eq(&self, other: &CompletionItem) -> bool {
-        match other {
-            CompletionItem::Other(other) => self == other,
-            _ => false,
-        }
-    }
-}
-
 impl CompletionItem {
     pub fn provider_priority(&self) -> i8 {
         match self {
             CompletionItem::Lsp(item) => item.provider_priority,
             // sorting path completions after LSP for now
-            CompletionItem::Other(_) => 1,
-            CompletionItem::Word(_) => 1,
+            CompletionItem::Path(_) | CompletionItem::Word(_) => 1,
         }
     }
 
     pub fn provider(&self) -> CompletionProvider {
         match self {
             CompletionItem::Lsp(item) => CompletionProvider::Lsp(item.provider),
-            CompletionItem::Other(item) => item.provider,
+            CompletionItem::Path(_) => CompletionProvider::Path,
             CompletionItem::Word(_) => CompletionProvider::Word,
         }
     }
@@ -159,8 +177,7 @@ impl CompletionItem {
     pub fn preselect(&self) -> bool {
         match self {
             CompletionItem::Lsp(LspCompletionItem { item, .. }) => item.preselect.unwrap_or(false),
-            CompletionItem::Other(_) => false,
-            CompletionItem::Word(_) => false,
+            CompletionItem::Path(_) | CompletionItem::Word(_) => false,
         }
     }
 }

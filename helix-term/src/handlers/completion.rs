@@ -23,8 +23,8 @@ use crate::ui::{self, Popup};
 use super::Handlers;
 
 pub use item::{
-    CompletionItem, CompletionItems, CompletionResponse, LspCompletionItem, WordCompletionItem,
-    WordEditContext,
+    CompletionItem, CompletionItems, CompletionResponse, LspCompletionItem, PathCompletionItem,
+    PathEditContext, WordCompletionItem, WordEditContext,
 };
 pub use request::CompletionHandler;
 pub use resolve::ResolveHandler;

@@ -111,32 +111,36 @@ impl Renderer<'_, '_> {
         );
     }
 
-    fn draw_eol_diagnostic(&mut self, diag: &Diagnostic, row: usize, col: usize) -> u16 {
+    fn draw_eol_diagnostic(&mut self, diag: &Diagnostic, row: usize, col: usize) -> usize {
         let style = self.styles.severity_style(diag.severity());
-        let width = self.renderer.viewport.width;
-        let start_col = (col - self.renderer.offset.col) as u16;
-        let mut end_col = start_col;
-        let mut draw_col = (col + 1) as u16;
+        let width = usize::from(self.renderer.viewport.width);
+        let Some(start) = col.saturating_add(1).checked_sub(self.renderer.offset.col) else {
+            return 0;
+        };
+        let mut draw_col = start;
+        let mut used = 0;
 
         for line in diag.message.lines() {
-            if !self.renderer.column_in_bounds(draw_col as usize, 1) {
+            if draw_col >= width {
                 break;
             }
 
-            (end_col, _) = self.renderer.set_string_truncated(
-                self.renderer.viewport.x + draw_col,
+            let (end, _) = self.renderer.set_string_truncated(
+                self.renderer.viewport.x + draw_col as u16,
                 row,
                 line,
-                width.saturating_sub(draw_col) as usize,
+                width - draw_col,
                 |_| style,
                 true,
                 false,
             );
 
-            draw_col = end_col - self.renderer.viewport.x + 2; // double space between lines
+            let end_col = usize::from(end - self.renderer.viewport.x);
+            used = end_col - start + 1;
+            draw_col = end_col + 2; // double space between lines
         }
 
-        end_col - start_col
+        used
     }
 
     fn draw_diagnostic(&mut self, diag: &Diagnostic, col: u16, next_severity: Option<Severity>) {
@@ -268,6 +272,15 @@ impl Renderer<'_, '_> {
 }
 
 impl Decoration for InlineDiagnostics<'_> {
+    fn decorate_virtual_graphemes(&self) -> bool {
+        false
+    }
+
+    fn needs_line_width(&self) -> bool {
+        // Past the right edge, every possible end-of-line message is off screen.
+        false
+    }
+
     fn render_virt_lines(
         &mut self,
         renderer: &mut TextRenderer,
@@ -318,7 +331,7 @@ impl Decoration for InlineDiagnostics<'_> {
         renderer.draw_multi_diagnostics(&mut self.state.stack);
         renderer.draw_diagnostics(&mut self.state.stack);
         let horizontal_off = renderer.row - renderer.first_row;
-        Position::new(horizontal_off, col_off as usize)
+        Position::new(horizontal_off, col_off)
     }
 
     fn reset_pos(&mut self, pos: usize) -> usize {
@@ -379,6 +392,102 @@ mod rendering_tests {
         }
     }
 
+    #[tokio::test]
+    async fn virtual_swatch_does_not_consume_a_diagnostic_anchor() {
+        use crate::ui::{document::render_text, text_decorations::DecorationManager};
+        use helix_core::text_annotations::InlineAnnotation;
+        use helix_view::View;
+
+        let area = Rect::new(0, 0, 16, 5);
+        let theme = Theme::default();
+        let anchor = 10;
+        let inline = [InlineAnnotation::new(anchor, "■")];
+        let inline_diagnostics = InlineDiagnosticsConfig {
+            cursor_line: DiagnosticFilter::Enable(Severity::Warning),
+            other_lines: DiagnosticFilter::Enable(Severity::Warning),
+            min_diagnostic_width: 8,
+            ..InlineDiagnosticsConfig::default()
+        };
+        let config = Config {
+            inline_diagnostics: inline_diagnostics.clone(),
+            ..Config::default()
+        };
+        let mut view = View::new(
+            helix_view::DocumentId::default(),
+            Vec::<helix_view::editor::GutterType>::new().into(),
+        );
+        view.area = area;
+        let mut doc = Document::from(
+            Rope::from_str("abcdefghijx\nZ"),
+            None,
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        doc.ensure_view_init(view.id);
+        let mut diag = diagnostic("!".into());
+        diag.range.start = anchor;
+        diag.range.end = anchor + 1;
+        doc.replace_diagnostics([diag], &[], None);
+
+        for (soft_wrap, left, expected_row) in [(false, 11, 0), (true, 0, 1)] {
+            doc.set_view_offset(
+                view.id,
+                helix_view::view::ViewPosition {
+                    horizontal_offset: left,
+                    ..Default::default()
+                },
+            );
+            let mut annotations = view.text_annotations(&doc, Some(&theme));
+            annotations.add_inline_annotations(&inline, None);
+            let format = helix_core::doc_formatter::TextFormat {
+                soft_wrap,
+                viewport_width: 11,
+                max_wrap: 0,
+                wrap_indicator: "".into(),
+                ..Default::default()
+            };
+            let text = doc.text().slice(..);
+            let source =
+                helix_core::visual_offset_from_block(text, 0, anchor, &format, &annotations).0;
+            assert_eq!(source.row, expected_row);
+            let following = helix_core::visual_offset_from_block(
+                text,
+                0,
+                text.line_to_char(1),
+                &format,
+                &annotations,
+            )
+            .0;
+            assert_eq!(following.row, source.row + 2);
+
+            let mut surface = Buffer::empty(area);
+            let mut renderer =
+                TextRenderer::new(&mut surface, &doc, &theme, Position::new(0, left), area);
+            let mut decorations = DecorationManager::default();
+            decorations.add_decoration(InlineDiagnostics::new(
+                &doc,
+                &theme,
+                0,
+                inline_diagnostics.clone(),
+                DiagnosticFilter::Disable,
+            ));
+            render_text(
+                &mut renderer,
+                text,
+                0,
+                &format,
+                &annotations,
+                None,
+                Vec::new(),
+                &theme,
+                decorations,
+            );
+            let message_col = (source.col - left) as u16 + inline_diagnostics.prefix_len + 1;
+            let message_row = (source.row + 1) as u16;
+            assert_eq!(surface[(message_col, message_row)].symbol.as_str(), "!");
+        }
+    }
+
     #[test]
     fn long_diagnostics_reserve_full_height_and_draw_only_visible_rows() {
         let doc = document();
@@ -412,6 +521,43 @@ mod rendering_tests {
         assert_eq!(surface[(2, 1)].symbol.as_str(), "x");
         assert_eq!(surface[(2, 2)].symbol.as_str(), "x");
         assert_eq!(surface[(0, 2)].symbol.as_str(), VER_BAR);
+    }
+
+    #[test]
+    fn eol_diagnostics_use_viewport_coordinates_on_long_lines() {
+        let doc = document();
+        let theme = Theme::default();
+        let config = InlineDiagnosticsConfig::default();
+        let styles = Styles::new(&theme);
+        let viewport = Rect::new(3, 1, 20, 1);
+        let diag = diagnostic("a\nb".into());
+        let mut surface = Buffer::empty(viewport);
+        for offset in [0, 65_530] {
+            let mut text = TextRenderer::new(
+                &mut surface,
+                &doc,
+                &theme,
+                Position::new(0, offset),
+                viewport,
+            );
+            let mut renderer = Renderer {
+                renderer: &mut text,
+                first_row: 0,
+                row: 0,
+                doc: &doc,
+                config: &config,
+                styles: &styles,
+            };
+            let width = renderer.draw_eol_diagnostic(&diag, 0, 65_535);
+            if offset == 0 {
+                assert_eq!(width, 0);
+                assert_eq!(surface[(3, 1)].symbol.as_str(), " ");
+            } else {
+                assert_eq!(width, 5);
+                assert_eq!(surface[(9, 1)].symbol.as_str(), "a");
+                assert_eq!(surface[(12, 1)].symbol.as_str(), "b");
+            }
+        }
     }
 
     #[test]

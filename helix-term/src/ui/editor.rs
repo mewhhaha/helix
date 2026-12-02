@@ -394,6 +394,7 @@ impl EditorView {
             return std::iter::once(visible.start as u32..visible.end as u32).collect();
         }
         let format = doc.text_format(area.width, Some(theme));
+        let plain = !format.soft_wrap && annotations.is_empty();
         let mut ranges: Vec<ops::Range<u32>> = Vec::new();
         for line in row..(row + area.height as usize).min(text.len_lines()) {
             let mut start = text.line_to_byte(line);
@@ -415,7 +416,7 @@ impl EditorView {
                 };
                 let left = offset.horizontal_offset;
                 let right = left + area.width as usize;
-                let formatter =
+                let mut formatter =
                     helix_core::doc_formatter::DocumentFormatter::new_at_visual_checkpoint(
                         text,
                         &format,
@@ -424,7 +425,18 @@ impl EditorView {
                         Position::new(top, left),
                     );
                 let mut chars = None;
-                for g in formatter {
+                loop {
+                    if plain {
+                        let next = formatter.next_visual_pos();
+                        if next.row == 0 && next.col < left {
+                            formatter.skip_ascii_before(
+                                formatter.next_char_pos().saturating_add(left - next.col),
+                            );
+                        }
+                    }
+                    let Some(g) = formatter.next() else {
+                        break;
+                    };
                     if g.line_idx != line
                         || g.visual_pos.row >= top + area.height as usize
                         || (!format.soft_wrap && g.visual_pos.col >= right)
@@ -1920,6 +1932,56 @@ mod color_value_tests {
             start + 4..start + 10
         });
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn long_ascii_highlight_seek_matches_full_traversal_at_wide_and_tab_edges() {
+        use helix_core::doc_formatter::DocumentFormatter;
+
+        let prefix = "x".repeat(10_000);
+        let mut doc = document_with_text(false, false, &format!("[\"{prefix}界\",\t\"tail\"]"));
+        let loader = helix_core::config::default_lang_loader();
+        doc.set_language_by_language_id("json", &loader).unwrap();
+        let text = doc.text().slice(..);
+        let area = Rect::new(0, 0, 3, 1);
+        let theme = Theme::default();
+        let annotations = TextAnnotations::default();
+        let mut reference_format = doc.text_format(area.width, Some(&theme));
+        reference_format.checkpoint_cache = None;
+        let reference: Vec<_> =
+            DocumentFormatter::new_at_prev_checkpoint(text, &reference_format, &annotations, 0)
+                .collect();
+        let wide = reference
+            .iter()
+            .find(|g| text.char(g.char_idx) == '界')
+            .unwrap();
+        let tab = reference
+            .iter()
+            .find(|g| text.char(g.char_idx) == '\t')
+            .unwrap();
+        assert!(wide.width() > 1 && tab.width() > 1);
+
+        for left in [9991, wide.visual_pos.col + 1, tab.visual_pos.col + 1] {
+            let mut visible = reference.iter().filter(|g| {
+                g.visual_pos.col + g.width() > left
+                    && g.visual_pos.col < left + usize::from(area.width)
+            });
+            let first = visible.next().unwrap();
+            let last = visible.last().unwrap_or(first);
+            let expected = text.char_to_byte(first.char_idx) as u32
+                ..text.char_to_byte(last.char_idx + last.doc_chars()) as u32;
+            let actual = EditorView::highlight_ranges(
+                &doc,
+                helix_view::view::ViewPosition {
+                    horizontal_offset: left,
+                    ..Default::default()
+                },
+                area,
+                &theme,
+                &annotations,
+            );
+            assert_eq!(actual, [expected], "left offset {left}");
+        }
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use helix_core::snippets::{ActiveSnippet, RenderedSnippet, Snippet};
-use helix_core::{self as core, chars, fuzzy::MATCHER, syntax, Change, Transaction};
+use helix_core::{chars, fuzzy::MATCHER, syntax, Change, Transaction};
 use helix_lsp::{lsp, util, OffsetEncoding};
 use helix_view::{
     editor::CompleteAction,
@@ -45,12 +45,12 @@ impl menu::Item for CompletionItem {
                         .as_ref()
                         .is_some_and(|tags| tags.contains(&lsp::CompletionItemTag::DEPRECATED))
             }
-            CompletionItem::Other(_) | CompletionItem::Word(_) => false,
+            CompletionItem::Path(_) | CompletionItem::Word(_) => false,
         };
 
         let label = match self {
             CompletionItem::Lsp(LspCompletionItem { item, .. }) => item.label.as_str(),
-            CompletionItem::Other(core::CompletionItem { label, .. }) => label,
+            CompletionItem::Path(item) => &item.label,
             CompletionItem::Word(item) => &item.label,
         };
 
@@ -107,7 +107,7 @@ impl menu::Item for CompletionItem {
                 }
                 None => "".into(),
             },
-            CompletionItem::Other(core::CompletionItem { kind, .. }) => kind.as_ref().into(),
+            CompletionItem::Path(item) => item.kind.into(),
             CompletionItem::Word(_) => "word".into(),
         };
 
@@ -205,8 +205,8 @@ impl Completion {
                             );
                             doc.apply_temporary(&transaction, view.id)
                         }
-                        CompletionItem::Other(core::CompletionItem { transaction, .. }) => {
-                            doc.apply_temporary(transaction, view.id)
+                        CompletionItem::Path(item) => {
+                            doc.apply_temporary(&item.transaction(), view.id)
                         }
                         CompletionItem::Word(item) => {
                             doc.apply_temporary(&item.transaction(), view.id)
@@ -266,9 +266,7 @@ impl Completion {
                                 snippet,
                             )
                         }
-                        CompletionItem::Other(core::CompletionItem { transaction, .. }) => {
-                            (transaction, None, None)
-                        }
+                        CompletionItem::Path(item) => (item.transaction(), None, None),
                         CompletionItem::Word(item) => (item.transaction(), None, None),
                     };
 
@@ -561,11 +559,8 @@ impl Component for Completion {
                     }
                     None => return,
                 },
-                CompletionItem::Other(option) => {
-                    let Some(doc) = option.documentation.as_deref() else {
-                        return;
-                    };
-                    markdowned(language, None, Some(doc))
+                CompletionItem::Path(option) => {
+                    Markdown::new(option.documentation(), cx.editor.syn_loader.clone())
                 }
                 CompletionItem::Word(_) => return,
             };
@@ -715,7 +710,7 @@ fn completion_changes(transaction: &Transaction, trigger_offset: usize) -> Vec<C
 #[cfg(test)]
 mod documentation_cache_tests {
     use arc_swap::{access::Map, ArcSwap};
-    use helix_core::{completion::CompletionProvider, Position};
+    use helix_core::{completion::CompletionProvider, Position, Range, Selection};
     use helix_view::{editor::Action, theme};
 
     use super::*;
@@ -738,13 +733,16 @@ mod documentation_cache_tests {
         editor
     }
 
-    fn item(editor: &Editor, label: &str, documentation: &str) -> CompletionItem {
-        CompletionItem::Other(core::CompletionItem {
-            transaction: Transaction::new(doc!(editor).text()),
-            label: label.to_owned().into(),
-            kind: "text".into(),
-            documentation: Some(documentation.into()),
-            provider: CompletionProvider::Word,
+    fn item(label: &str, documentation: &str) -> CompletionItem {
+        CompletionItem::Lsp(LspCompletionItem {
+            item: lsp::CompletionItem {
+                label: label.into(),
+                documentation: Some(lsp::Documentation::String(documentation.into())),
+                ..Default::default()
+            },
+            provider: Default::default(),
+            resolved: true,
+            provider_priority: 0,
         })
     }
 
@@ -768,27 +766,27 @@ mod documentation_cache_tests {
     }
 
     #[tokio::test]
-    async fn lazy_word_edits_preview_and_accept_for_all_cursors() {
+    async fn lazy_word_edits_preview_accept_and_undo_for_unequal_prefixes() {
         use crate::handlers::completion::{WordCompletionItem, WordEditContext};
         use crate::{ctrl, key};
         use helix_view::handlers::completion::ResponseContext;
+        const SOURCE: &str = "prin\nx = p\n";
         let mut editor = editor();
         let context = {
             let (view, doc) = current!(editor);
             let transaction = Transaction::change(
                 doc.text(),
-                [(0, doc.text().len_chars(), Some("fo\nfo\n".into()))].into_iter(),
+                [(0, doc.text().len_chars(), Some(SOURCE.into()))].into_iter(),
             );
             assert!(doc.apply(&transaction, view.id));
             doc.set_selection(
                 view.id,
-                core::Selection::new(vec![core::Range::point(2), core::Range::point(5)].into(), 1),
+                Selection::new(vec![Range::point(4), Range::point(10)].into(), 0),
             );
-            let context = Arc::new(WordEditContext {
-                rope: doc.text().clone(),
-                selection: doc.selection(view.id).clone(),
-                edit_diff: 2,
-            });
+            let context = Arc::new(WordEditContext::new(
+                doc.text().clone(),
+                doc.selection(view.id),
+            ));
             let savepoint = doc.savepoint(view);
             editor.handlers.completions.active_completions.insert(
                 CompletionProvider::Word,
@@ -801,7 +799,7 @@ mod documentation_cache_tests {
             context
         };
         editor.last_completion = Some(CompleteAction::Triggered);
-        let items = ["foobár", "food"]
+        let items = ["printf", "println"]
             .into_iter()
             .map(|label| {
                 CompletionItem::Word(WordCompletionItem {
@@ -810,7 +808,7 @@ mod documentation_cache_tests {
                 })
             })
             .collect();
-        let mut completion = Completion::new(&editor, items, 5);
+        let mut completion = Completion::new(&editor, items, 4);
         let mut jobs = crate::job::Jobs {
             wait_futures: Default::default(),
             callbacks: tokio::sync::mpsc::channel(1).1,
@@ -832,7 +830,7 @@ mod documentation_cache_tests {
             .to_owned();
         assert_eq!(
             doc!(cx.editor).text().to_string(),
-            format!("{first}\n{first}\n")
+            format!("{first}\nx = {first}\n")
         );
         completion.handle_event(&Event::Key(ctrl!('n')), &mut cx);
         let second = completion
@@ -845,24 +843,28 @@ mod documentation_cache_tests {
         assert_ne!(first, second);
         assert_eq!(
             doc!(cx.editor).text().to_string(),
-            format!("{second}\n{second}\n")
+            format!("{second}\nx = {second}\n")
         );
+        if second != "println" {
+            completion.handle_event(&Event::Key(ctrl!('p')), &mut cx);
+        }
         completion.handle_event(&Event::Key(key!(Enter)), &mut cx);
-        assert_eq!(
-            doc!(cx.editor).text().to_string(),
-            format!("{second}\n{second}\n")
-        );
+        assert_eq!(doc!(cx.editor).text().to_string(), "println\nx = println\n");
         assert!(matches!(
             cx.editor.last_completion,
             Some(CompleteAction::Applied { .. })
         ));
+        let (view, doc) = current!(cx.editor);
+        doc.append_changes_to_history(view);
+        assert!(doc.undo(view));
+        assert_eq!(doc.text().to_string(), SOURCE);
     }
 
     #[tokio::test]
     async fn completion_render_reuses_markdown_and_refreshes_resolved_or_selected_content() {
         let mut editor = editor();
-        let first_item = item(&editor, "first", "**First** documentation.");
-        let second_item = item(&editor, "second", "Second documentation.");
+        let first_item = item("first", "**First** documentation.");
+        let second_item = item("second", "Second documentation.");
         let mut completion = Completion::new(&editor, vec![first_item.clone(), second_item], 0);
         completion.popup.contents_mut().move_down();
         render(&mut completion, &mut editor);
@@ -885,7 +887,7 @@ mod documentation_cache_tests {
 
         completion.replace_item(
             &first_item,
-            item(&editor, "first resolved", "Resolved documentation."),
+            item("first resolved", "Resolved documentation."),
         );
         render(&mut completion, &mut editor);
         let resolved = completion

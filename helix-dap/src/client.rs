@@ -146,11 +146,22 @@ impl Requester {
 }
 
 #[derive(Debug)]
+struct BreakpointSync {
+    revision: u64,
+    queued: Option<Vec<SourceBreakpoint>>,
+}
+
+#[derive(Debug)]
 pub struct Client {
     id: DebugAdapterId,
     _process: Option<Child>,
     server_tx: UnboundedSender<Payload>,
     request_counter: Arc<AtomicU64>,
+    session_epoch: Arc<RequestEpoch>,
+    // A path is present only while setBreakpoints is outstanding. Each edit
+    // increments its desired revision, including toggles back to the same set.
+    breakpoint_syncs: HashMap<PathBuf, BreakpointSync>,
+    configuring_breakpoints: bool,
     stop_epoch: Arc<RequestEpoch>,
     selection_epoch: Arc<RequestEpoch>,
     variables_epoch: Arc<RequestEpoch>,
@@ -219,6 +230,7 @@ where
 
 impl Drop for Client {
     fn drop(&mut self) {
+        self.session_epoch.invalidate();
         self.invalidate_stop_requests();
     }
 }
@@ -258,6 +270,9 @@ impl Client {
             _process: process,
             server_tx,
             request_counter: Arc::new(AtomicU64::new(0)),
+            session_epoch: Arc::default(),
+            breakpoint_syncs: HashMap::new(),
+            configuring_breakpoints: false,
             stop_epoch: Arc::default(),
             selection_epoch: Arc::default(),
             variables_epoch: Arc::default(),
@@ -622,7 +637,7 @@ impl Client {
         &mut self,
         args: Option<DisconnectArguments>,
     ) -> impl Future<Output = Result<Value>> {
-        self.invalidate_stop_requests();
+        self.reset_session_requests();
         self.connection_type = None;
         self.call::<requests::Disconnect>(args)
     }
@@ -631,27 +646,27 @@ impl Client {
         &mut self,
         args: Option<TerminateArguments>,
     ) -> impl Future<Output = Result<Value>> {
-        self.invalidate_stop_requests();
+        self.reset_session_requests();
         self.connection_type = None;
         self.call::<requests::Terminate>(args)
     }
 
     pub fn launch(&mut self, args: serde_json::Value) -> impl Future<Output = Result<Value>> {
-        self.invalidate_stop_requests();
+        self.reset_session_requests();
         self.connection_type = Some(ConnectionType::Launch);
         self.starting_request_args = Some(args.clone());
         self.call::<requests::Launch>(args)
     }
 
     pub fn attach(&mut self, args: serde_json::Value) -> impl Future<Output = Result<Value>> {
-        self.invalidate_stop_requests();
+        self.reset_session_requests();
         self.connection_type = Some(ConnectionType::Attach);
         self.starting_request_args = Some(args.clone());
         self.call::<requests::Attach>(args)
     }
 
     pub fn restart(&mut self) -> impl Future<Output = Result<Value>> {
-        self.invalidate_stop_requests();
+        self.reset_session_requests();
         let args = if let Some(args) = &self.starting_request_args {
             args.clone()
         } else {
@@ -660,11 +675,67 @@ impl Client {
         self.call::<requests::Restart>(args)
     }
 
-    pub async fn set_breakpoints(
+    fn reset_session_requests(&mut self) {
+        self.session_epoch.invalidate();
+        self.breakpoint_syncs.clear();
+        self.configuring_breakpoints = false;
+        self.invalidate_stop_requests();
+    }
+
+    pub fn session_guard(&self) -> RequestGuard {
+        self.session_epoch.guard()
+    }
+
+    pub fn queue_breakpoints(
+        &mut self,
+        path: PathBuf,
+        desired: Vec<SourceBreakpoint>,
+    ) -> Option<(u64, Vec<SourceBreakpoint>)> {
+        use std::collections::hash_map::Entry;
+        match self.breakpoint_syncs.entry(path) {
+            Entry::Occupied(mut entry) => {
+                let sync = entry.get_mut();
+                sync.revision += 1;
+                sync.queued = Some(desired);
+                None
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(BreakpointSync {
+                    revision: 1,
+                    queued: None,
+                });
+                Some((1, desired))
+            }
+        }
+    }
+
+    /// Hand off the latest queued set before acknowledging an obsolete revision.
+    pub fn finish_breakpoint_sync(
+        &mut self,
+        path: &std::path::Path,
+        sent: u64,
+    ) -> Option<(u64, Vec<SourceBreakpoint>)> {
+        let sync = self.breakpoint_syncs.get_mut(path)?;
+        if sync.revision != sent {
+            return sync.queued.take().map(|points| (sync.revision, points));
+        }
+        self.breakpoint_syncs.remove(path);
+        None
+    }
+
+    pub fn begin_breakpoint_configuration(&mut self) {
+        self.configuring_breakpoints = true;
+    }
+
+    pub fn take_ready_configuration(&mut self) -> bool {
+        self.breakpoint_syncs.is_empty() && std::mem::take(&mut self.configuring_breakpoints)
+    }
+
+    pub fn set_breakpoints(
         &self,
         file: PathBuf,
         breakpoints: Vec<SourceBreakpoint>,
-    ) -> Result<Option<Vec<Breakpoint>>> {
+    ) -> impl Future<Output = Result<Option<Vec<Breakpoint>>>> + 'static {
         let args = requests::SetBreakpointsArguments {
             source: Source {
                 path: Some(file),
@@ -680,25 +751,30 @@ impl Client {
             source_modified: Some(false),
         };
 
-        let response = self.request::<requests::SetBreakpoints>(args).await?;
-
-        Ok(response.breakpoints)
+        let request = self.call::<requests::SetBreakpoints>(args);
+        async move {
+            let response: requests::SetBreakpointsResponse =
+                serde_json::from_value(request.await?)?;
+            Ok(response.breakpoints)
+        }
     }
 
-    pub async fn configuration_done(&self) -> Result<()> {
-        if !self
+    pub fn configuration_done(&self) -> impl Future<Output = Result<()>> + 'static {
+        let supported = self
             .caps
             .as_ref()
             .and_then(|caps| caps.supports_configuration_done_request)
-            .unwrap_or(false)
-        {
-            return Ok(());
+            .unwrap_or(false);
+
+        let request = supported.then(|| {
+            self.call::<requests::ConfigurationDone>(Some(requests::ConfigurationDoneArguments {}))
+        });
+        async move {
+            if let Some(request) = request {
+                request.await?;
+            }
+            Ok(())
         }
-
-        self.call::<requests::ConfigurationDone>(Some(requests::ConfigurationDoneArguments {}))
-            .await?;
-
-        Ok(())
     }
 
     pub fn continue_thread(&self, thread_id: ThreadId) -> impl Future<Output = Result<Value>> {

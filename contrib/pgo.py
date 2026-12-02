@@ -21,6 +21,7 @@ MERGED = ARTIFACTS / "helix.profdata"
 METADATA = ARTIFACTS / "build.json"
 INSTRUMENTED = ARTIFACTS / "instrumented"
 OPTIMIZED = ARTIFACTS / "optimized"
+REQUIRED_FLAGS = ["--cfg", "tokio_unstable", "-C", "target-feature=-crt-static"]
 
 
 def output(*command):
@@ -36,12 +37,15 @@ def compiler():
 def source_hash():
     paths = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-         "--", "*.rs", "Cargo.toml", "**/Cargo.toml", "Cargo.lock"], cwd=ROOT
+         "--", "*.rs", "Cargo.toml", "**/Cargo.toml", "Cargo.lock", "languages.toml", "theme.toml",
+         "base16_theme.toml", ".cargo/config.toml", "rust-toolchain.toml"], cwd=ROOT
     ).split(b"\0")
     digest = hashlib.sha256()
     for path in sorted(set(paths) - {b""}):
-        digest.update(path + b"\0")
-        digest.update((ROOT / os.fsdecode(path)).read_bytes())
+        file = ROOT / os.fsdecode(path)
+        if file.is_file():
+            digest.update(path + b"\0")
+            digest.update(hashlib.sha256(file.read_bytes()).digest())
     return digest.hexdigest()
 
 
@@ -59,6 +63,36 @@ def inherited_flags():
     return shlex.split(os.environ.get("RUSTFLAGS", ""))
 
 
+def build_inputs():
+    # Cargo reads config from the invocation directory, its ancestors and CARGO_HOME.
+    dirs = [path / ".cargo" for path in (ROOT, *ROOT.parents)]
+    dirs.append(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")))
+    configs = {}
+    for directory in dirs:
+        for name in ("config", "config.toml"):
+            path = directory / name
+            if path.is_file():
+                configs[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+                break  # Cargo prefers the extensionless file if both exist.
+    compiler_env = {
+        "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTFLAGS", "CARGO_INCREMENTAL",
+    }
+    env = {
+        key: value for key, value in os.environ.items()
+        if key in compiler_env or key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_RUSTC"))
+    }
+    return {
+        "generate": cargo_flags("generate"),
+        "use": cargo_flags("use"),
+        "required_flags": REQUIRED_FLAGS,
+        "flags": inherited_flags(),
+        "explicit_flags": "RUSTFLAGS" in os.environ or "CARGO_ENCODED_RUSTFLAGS" in os.environ,
+        "environment": env,
+        "configs": configs,
+    }
+
+
 def cargo_flags(kind):
     return ["-C", "target-cpu=native", "-C", f"profile-{kind}={RAW if kind == 'generate' else MERGED}"]
 
@@ -71,7 +105,7 @@ def cargo(command, target_dir, info, kind, install_root=None):
     inherited = inherited_flags()
     if "RUSTFLAGS" in env or "CARGO_ENCODED_RUSTFLAGS" in env:
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
-            inherited + ["--cfg", "tokio_unstable", "-C", "target-feature=-crt-static"] + flags
+            inherited + REQUIRED_FLAGS + flags
         )
     config = 'target."cfg(all())".rustflags=' + json.dumps(flags)
     arguments = ["cargo", *command, "--profile", "opt", "--locked",
@@ -91,15 +125,16 @@ def build():
     info = compiler()
     llvm_profdata(info)
     source = source_hash()
+    inputs = build_inputs()
     RAW.mkdir(parents=True, exist_ok=True)
     for profile in RAW.glob("helix-*.profraw"):
         profile.unlink()
     MERGED.unlink(missing_ok=True)
     METADATA.unlink(missing_ok=True)
     cargo(["build", "--package", "helix-term", "--bin", "hx"], INSTRUMENTED, info, "generate")
-    if source != source_hash():
+    if source != source_hash() or inputs != build_inputs():
         raise RuntimeError("Source changed during instrumentation; run just pgo-build again")
-    info.update(source=source, flags=inherited_flags(), binary=hashlib.sha256(binary(info).read_bytes()).hexdigest())
+    info.update(source=source, inputs=inputs, binary=hashlib.sha256(binary(info).read_bytes()).hexdigest())
     METADATA.write_text(json.dumps(info, indent=2) + "\n")
     print(f"Instrumented binary: {binary(info)}", flush=True)
 
@@ -110,7 +145,7 @@ def checked_build():
     info = json.loads(METADATA.read_text())
     if compiler() != {key: info[key] for key in ("compiler", "host")}:
         raise RuntimeError("The Rust toolchain changed; run just pgo-build again")
-    if info["source"] != source_hash() or info["flags"] != inherited_flags():
+    if info["source"] != source_hash() or info.get("inputs") != build_inputs():
         raise RuntimeError("The source or compiler flags changed; run just pgo-build again")
     if hashlib.sha256(binary(info).read_bytes()).hexdigest() != info["binary"]:
         raise RuntimeError("The instrumented binary changed; run just pgo-build again")
